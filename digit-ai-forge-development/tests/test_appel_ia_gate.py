@@ -592,6 +592,184 @@ def test_cli_option_inconnue_est_un_usage(capsys: pytest.CaptureFixture[str]) ->
     assert "usage:" in capsys.readouterr().err
 
 
+# --- IA7, B5, B6 : la rédaction par IA et sa sortie de refus (TF-2775) -----------------------
+
+REDACTION_SANS_REFUS = '''\
+import anthropic
+
+CONSIGNE = "Rédige un brouillon de réponse au message reçu, dans le ton de l'agence."
+_ECHECS = ("max_tokens", "refusal")
+
+
+def brouillon(client: anthropic.Anthropic, modele: str, message: str) -> str:
+    r = client.messages.create(
+        model=modele,
+        max_tokens=4000,
+        output_config={"effort": "low"},
+        system=CONSIGNE,
+        messages=[{"role": "user", "content": message}],
+    )
+    if r.stop_reason in _ECHECS:
+        raise RuntimeError(r.stop_reason)
+    return str(r.content[0].text)
+'''
+
+REDACTION_AVEC_REFUS = REDACTION_SANS_REFUS.replace(
+    "_ECHECS = (",
+    'LIGNE_DE_REFUS = "REFUS :"\n_ECHECS = (',
+).replace(
+    "    return str(r.content[0].text)",
+    "    texte = str(r.content[0].text)\n"
+    "    if texte.startswith(LIGNE_DE_REFUS):\n"
+    "        raise RuntimeError(texte)\n"
+    "    return texte",
+)
+
+
+def test_redaction_par_ia_sans_ligne_de_refus_est_un_ECHEC(tmp_path: Path) -> None:
+    """7 rédactions réelles sur 20 écrivaient « Pas de brouillon… » en prose, et le produit le
+    déposait comme brouillon : aucune sortie de refus n'était convenue."""
+    _ecrire(tmp_path, "app/brouillon.py", REDACTION_SANS_REFUS)
+    verdict = run_appel_ia_gate(tmp_path)
+    assert verdict.passed is False
+    assert _regles(tmp_path) == ["IA7"]
+    ia7 = next(f for f in verdict.findings if f.get("regle") == "IA7")
+    assert ia7["ligne"] == "3", "la ligne de la consigne de rédaction"
+    assert "REFUS" in ia7["remede"] and "taux de refus" in ia7["remede"]
+
+
+def test_redaction_avec_ligne_de_refus_reconnue_passe(tmp_path: Path) -> None:
+    """Le remède proposé (une ligne de refus marquée, reconnue avant tout dépôt) fait passer."""
+    _ecrire(tmp_path, "app/brouillon.py", REDACTION_AVEC_REFUS)
+    assert run_appel_ia_gate(tmp_path).passed is True
+
+
+def test_la_ligne_de_refus_peut_etre_reconnue_dans_un_autre_fichier(tmp_path: Path) -> None:
+    _ecrire(tmp_path, "app/brouillon.py", REDACTION_SANS_REFUS)
+    _ecrire(tmp_path, "app/refus.py", 'MARQUEUR_REFUS = "REFUS :"\n')
+    assert _regles(tmp_path) == []
+
+
+def test_un_nom_de_ligne_de_refus_suffit_au_gate_statique(tmp_path: Path) -> None:
+    code = REDACTION_SANS_REFUS.replace("_ECHECS = (", "ligne_de_refus = 'x'\n_ECHECS = (")
+    _ecrire(tmp_path, "app/brouillon.py", code)
+    assert _regles(tmp_path) == []
+
+
+def test_un_connecteur_qui_ne_redige_pas_n_a_pas_besoin_de_refus(tmp_path: Path) -> None:
+    code = REDACTION_SANS_REFUS.replace(
+        "Rédige un brouillon de réponse au message reçu, dans le ton de l'agence.",
+        "Classe le message reçu parmi les rubriques données et réponds par son numéro.",
+    )
+    _ecrire(tmp_path, "app/classement.py", code)
+    assert _regles(tmp_path) == []
+
+
+def test_une_consigne_de_redaction_en_docstring_ne_compte_pas(tmp_path: Path) -> None:
+    code = '"""Rédige un brouillon de réponse au message reçu."""\n' + REDACTION_SANS_REFUS.replace(
+        "Rédige un brouillon de réponse au message reçu, dans le ton de l'agence.",
+        "Classe le message reçu parmi les rubriques données.",
+    )
+    _ecrire(tmp_path, "app/brouillon.py", code)
+    assert _regles(tmp_path) == []
+
+
+def _rediges(n: int) -> list[dict[str, object]]:
+    return [
+        {"traitement": "brouillon", "entree": MODELE_DE_REPONSE, "sortie": BROUILLON_REEL}
+        for _ in range(n)
+    ]
+
+
+def _refuses(n: int) -> list[dict[str, object]]:
+    return [
+        {"traitement": "brouillon", "entree": MODELE_DE_REPONSE,
+         "sortie": "REFUS : le message n'appelle aucune réponse", "refus": True}
+        for _ in range(n)
+    ]
+
+
+def test_banc_dont_la_sortie_est_un_commentaire_du_modele_est_un_ECHEC(tmp_path: Path) -> None:
+    """« Pas de brouillon… » déposé comme brouillon : 7 rédactions réelles sur 20 au banc."""
+    commentaire = {"traitement": "brouillon", "entree": MODELE_DE_REPONSE,
+                   "sortie": "Pas de brouillon : ce message n'appelle aucune réponse."}
+    banc = _banc(tmp_path, [*_rediges(13), *[commentaire] * 7])
+    verdict = run_appel_ia_gate(tmp_path, banc)
+    assert verdict.passed is False
+    assert [f["regle"] for f in verdict.findings if "regle" in f] == ["B5"] * 7
+
+
+def test_le_meme_texte_declare_en_refus_n_est_pas_un_commentaire_depose(tmp_path: Path) -> None:
+    refus = {"traitement": "brouillon", "entree": MODELE_DE_REPONSE, "refus": True,
+             "sortie": "Pas de brouillon : ce message n'appelle aucune réponse."}
+    assert _regles_du_banc(tmp_path, _banc(tmp_path, [refus])) == []
+
+
+def test_banc_dont_la_sortie_s_ouvre_sur_un_en_tete_interdit_est_un_ECHEC(
+    tmp_path: Path,
+) -> None:
+    """2 textes sur 20 s'ouvraient sur « Objet : » : l'en-tête n'est pas le texte demandé."""
+    avec_objet = {"traitement": "brouillon", "entree": MODELE_DE_REPONSE,
+                  "sortie": "Objet : votre séjour\n\n" + BROUILLON_REEL}
+    banc = _banc(tmp_path, [avec_objet])
+    assert _regles_du_banc(tmp_path, banc) == [], "sans consigne, l'en-tête n'est pas jugé"
+    verdict = run_appel_ia_gate(tmp_path, banc, debuts_interdits=["objet :"])
+    assert [f["regle"] for f in verdict.findings if "regle" in f] == ["B5"]
+    assert verdict.passed is False
+
+
+def test_taux_de_refus_au_dela_du_seuil_est_un_ECHEC(tmp_path: Path) -> None:
+    """Une consigne de refus trop large a fait passer les refus à 18 sur 20."""
+    banc = _banc(tmp_path, [*_rediges(2), *_refuses(18)])
+    verdict = run_appel_ia_gate(tmp_path, banc, taux_refus_max=0.35)
+    assert verdict.passed is False
+    constat = next(f for f in verdict.findings if f.get("regle") == "B6")
+    assert "18 sur 20" in constat["issue"] and "90%" in constat["issue"]
+    assert "consigne de refus" in constat["remede"]
+
+
+def test_taux_de_refus_sous_le_seuil_passe(tmp_path: Path) -> None:
+    banc = _banc(tmp_path, [*_rediges(16), *_refuses(4)])
+    assert run_appel_ia_gate(tmp_path, banc, taux_refus_max=0.35).passed is True
+
+
+def test_taux_de_refus_sans_seuil_est_mesure_et_non_juge(tmp_path: Path) -> None:
+    banc = _banc(tmp_path, [*_rediges(13), *_refuses(7)])
+    verdict = run_appel_ia_gate(tmp_path, banc)
+    assert verdict.passed is True
+    notice = next(f for f in verdict.findings if "refus sur" in f.get("skipped", ""))
+    assert "7 refus sur 20 (35%)" in notice["skipped"] and "non jugé" in notice["skipped"]
+
+
+def test_le_taux_de_refus_se_juge_par_traitement(tmp_path: Path) -> None:
+    """Un classement qui ne refuse jamais ne dilue pas le refus d'une rédaction."""
+    classement = [{"traitement": "classement", "entree": "a b c", "sortie": "2"}] * 20
+    banc = _banc(tmp_path, [*_refuses(10), *classement])
+    verdict = run_appel_ia_gate(tmp_path, banc, taux_refus_max=0.3)
+    assert [f["regle"] for f in verdict.findings if "regle" in f] == ["B6"]
+
+
+def test_cli_taux_et_debut_interdit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    banc = _banc(tmp_path, [*_rediges(2), *_refuses(18)])
+    assert main([str(tmp_path), "--banc", str(banc), "--taux-refus-max", "0.35"]) == 1
+    assert "[B6]" in capsys.readouterr().err
+    objet = {"traitement": "brouillon", "entree": MODELE_DE_REPONSE,
+             "sortie": "Objet : x\n" + BROUILLON_REEL}
+    banc = _banc(tmp_path, [objet])
+    assert main([str(tmp_path), "--banc", str(banc), "--debut-interdit", "Objet :"]) == 1
+    assert "[B5]" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("seuil", ["1.5", "-0.1", "beaucoup"])
+def test_cli_seuil_hors_de_zero_a_un_est_un_usage(
+    seuil: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main([str(tmp_path), "--taux-refus-max", seuil]) == 2
+    assert "usage:" in capsys.readouterr().err
+
+
 # --- CLI ---------------------------------------------------------------------------------
 
 
@@ -641,13 +819,13 @@ def _discipline() -> str:
 
 def test_le_playbook_exige_chaque_regle_que_le_gate_juge() -> None:
     discipline = _discipline()
-    for regle in ("IA1", "IA2", "IA3", "IA4", "IA5", "IA6", "IA8"):
+    for regle in ("IA1", "IA2", "IA3", "IA4", "IA5", "IA6", "IA7", "IA8"):
         assert f"**{regle}," in discipline, f"{regle} manque à la consigne de construction"
         assert regle in _REMEDES, f"{regle} : le gate ne juge pas ce que le playbook dit"
-    for regle in ("B1", "B2", "B3", "B4"):
+    for regle in ("B1", "B2", "B3", "B4", "B5", "B6"):
         assert f"{regle} (" in discipline, f"{regle} : le banc est décrit au playbook"
         assert regle in _REMEDES, f"{regle} : le gate ne juge pas ce que le playbook dit"
-    assert "TF-2774" in discipline and "TF-2766" in discipline
+    assert "TF-2774" in discipline and "TF-2766" in discipline and "TF-2775" in discipline
 
 
 def test_la_commande_du_playbook_est_celle_du_gate() -> None:
@@ -656,7 +834,9 @@ def test_la_commande_du_playbook_est_celle_du_gate() -> None:
     assert module is not None, "le playbook donne la commande du gate"
     assert importlib.util.find_spec(module.group(1)) is not None, "le module cité existe"
     assert module.group(1) == "conductor.gates.appel_ia_gate"
-    assert "--banc" in bloc and "--banc" in gate_source(), "playbook et gate alignés sur --banc"
+    for option in ("--banc", "--taux-refus-max", "--debut-interdit"):
+        assert option in _discipline() and option in gate_source(), f"{option} : playbook et gate"
+    assert "--banc" in bloc and "--taux-refus-max" in bloc
 
 
 def gate_source() -> str:

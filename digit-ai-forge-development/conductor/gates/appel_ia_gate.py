@@ -39,10 +39,24 @@ et, sur un BANC (``--banc``, ce que le fournisseur ACTIF a rendu),
   plus ; B3 : un modèle servi différent du modèle réglé ; B4 : un test de connexion qui ne joue
   pas le modèle réglé du traitement.
 
+TF-2775 (Produit-12, RS-46, 22/11/2026) ajoute le refus. Quand le modèle juge qu'aucune réponse
+ne convient, il l'écrit en prose (« Pas de brouillon… ») et le produit le déposait comme brouillon :
+7 rédactions réelles sur 20 au banc du 22/11, plus 2 textes ouverts sur « Objet : ». Une consigne
+de refus trop large a fait passer les refus à 18 sur 20. Le gate relève donc
+
+- IA7 : un connecteur dont la consigne demande de rédiger, sans ligne de refus convenue nulle part
+  dans le code (``MARQUEUR_REFUS``, ``REFUS :``) ;
+- B5 : sur le banc, un commentaire du modèle déposé comme texte rédigé, ou une sortie qui s'ouvre
+  sur un début interdit (``--debut-interdit``) ;
+- B6 : un taux de refus au-delà du seuil donné (``--taux-refus-max``), par traitement ; sans seuil,
+  le taux est mesuré et dit « non jugé ».
+
 Ce que le gate ne juge pas (``non_juge``) : la valeur du réglage (un effort mal choisi passe), que
 le réglage soit propre à CHAQUE traitement, que le traitement d'une troncature ou d'un refus soit
 un échec tracé plutôt qu'un texte rendu, et les connecteurs écrits en TypeScript ou JavaScript.
-La mesure sur banc réel reste due avant la mise en production.
+Il ne juge pas non plus que la ligne de refus soit LUE avant le dépôt (IA7 voit son nom ou sa
+forme dans le code, B5 la prouve au banc), ni qu'elle soit bornée aux cas où personne ne lira la
+réponse. La mesure sur banc réel reste due avant la mise en production.
 """
 
 from __future__ import annotations
@@ -142,7 +156,41 @@ _NOM_TEST_CONNEXION = re.compile(
 # Mesuré chez Produit-12 : 188 brouillons de production à 0,94 à 1,00 de leur modèle d'entrée.
 SEUIL_RESSEMBLANCE = 0.94
 
+# --- Rédaction par IA et sortie de refus (TF-2775) --------------------------------------------
+
+# La consigne d'un traitement de rédaction : elle demande un brouillon, une réponse à un message.
+_CONSIGNE_DE_REDACTION = re.compile(
+    r"(?i)\b(?:brouillon|r[ée]dige\w*|draft|r[ée]ponse\s+(?:au|à|a)\s+(?:mail|courriel|message))\b"
+)
+# Le nom d'une ligne de refus convenue (``MARQUEUR_REFUS``, ``ligne_de_refus``) ou la ligne
+# elle-même, courte, qui s'ouvre sur ``REFUS :``.
+_MARQUEUR_DE_REFUS = re.compile(
+    r"(?i)(?:marqueur|ligne|prefixe|prefix|marker|sentinelle|sentinel)_?(?:de_)?refus"
+    r"|refus_?(?:marqueur|marker|prefix|prefixe|ligne|convenu)"
+)
+_LIGNE_DE_REFUS = re.compile(r"(?i)^\s*refus\s*:")
+# Un commentaire du modèle qui tient lieu de texte : « Pas de brouillon… », « Je ne peux pas… ».
+_COMMENTAIRE_DU_MODELE = re.compile(
+    r"(?i)^\s*(?:pas\s+de\s+(?:brouillon|r[ée]ponse)|aucune?\s+(?:r[ée]ponse|brouillon)"
+    r"|je\s+(?:ne\s+)?(?:peux|vais|dois)\s+(?:pas|ne)|il\s+n'y\s+a\s+pas\s+(?:lieu|de)"
+    r"|no\s+(?:draft|reply|response)|i\s+(?:can't|cannot|won't))"
+)
+
 _REMEDES = {
+    "IA7": (
+        "convenir d'une ligne de refus marquée (`REFUS : <motif>`), la faire reconnaître par le "
+        "produit avant tout dépôt, la borner aux cas où personne ne lira la réponse, puis "
+        "mesurer le taux de refus sur banc réel (`--banc`, `--taux-refus-max`)"
+    ),
+    "B5": (
+        "reconnaître le refus par sa ligne marquée (`REFUS : <motif>`) avant tout dépôt ; un "
+        "commentaire du modèle ou un en-tête hors du texte demandé ne se dépose jamais comme "
+        "texte rédigé"
+    ),
+    "B6": (
+        "resserrer la consigne de refus (trop large, elle fait refuser des cas qui ont une "
+        "réponse) puis rejouer le banc ; le seuil se choisit avant la mise en production"
+    ),
     "B1": (
         "traiter une sortie vide comme un échec nommé, régler la réflexion et la limite de sortie "
         "(IA2) puis rejouer le banc"
@@ -197,6 +245,8 @@ class _Fichier:
     jetons: set[str] = field(default_factory=set)
     arrets_traites: set[str] = field(default_factory=set)
     litteraux: list[tuple[int, str, bool]] = field(default_factory=list)  # (ligne, quoi, daté)
+    redaction: int = 0  # ligne de la consigne de rédaction d'un connecteur, 0 s'il n'y en a pas
+    marqueur_de_refus: bool = False  # le code nomme ou reconnaît une ligne de refus convenue
     replis: list[tuple[int, str]] = field(default_factory=list)  # (ligne, forme du repli)
     tests_de_connexion: list[tuple[int, str]] = field(default_factory=list)  # (ligne, modèle)
 
@@ -368,6 +418,20 @@ def _touche_l_ia(n: ast.AST, appelantes: set[str], docstrings: set[int]) -> bool
     )
 
 
+def _consigne_de_redaction(arbre: ast.AST, docstrings: set[int]) -> int:
+    """Ligne de la première consigne qui demande à l'IA de rédiger un texte, 0 sinon."""
+    lignes = [
+        n.lineno
+        for n in ast.walk(arbre)
+        if isinstance(n, ast.Constant)
+        and isinstance(n.value, str)
+        and id(n) not in docstrings
+        and len(n.value) >= 20
+        and _CONSIGNE_DE_REDACTION.search(n.value)
+    ]
+    return min(lignes) if lignes else 0
+
+
 def _est_trace(n: ast.AST) -> bool:
     """Un échec se montre : il est relancé, ou tracé, ou compté."""
     for x in ast.walk(n):
@@ -526,10 +590,15 @@ def _analyser(chemin: Path) -> _Fichier | None:
     docstrings = _docstrings(arbre)
     premier_appel = _premier_appel(arbre, docstrings)
     appelantes = _fonctions_appelantes(arbre, docstrings) if premier_appel else set()
+    jetons = _jetons(arbre, docstrings)
     return _Fichier(
         chemin=chemin,
         premier_appel=premier_appel,
-        jetons=_jetons(arbre, docstrings),
+        redaction=_consigne_de_redaction(arbre, docstrings) if premier_appel else 0,
+        marqueur_de_refus=any(
+            _MARQUEUR_DE_REFUS.search(j) or _LIGNE_DE_REFUS.match(j) for j in jetons
+        ),
+        jetons=jetons,
         arrets_traites=_arrets_traites(arbre),
         litteraux=_litteraux(arbre, docstrings, texte.splitlines()),
         replis=_replis_silencieux(arbre, docstrings, appelantes) if premier_appel else [],
@@ -608,7 +677,9 @@ def relever_appels_ia(
     non_juges: list[dict[str, str]] = []
     connecteurs = 0
     datés: list[_Fichier] = []
+    redacteurs: list[_Fichier] = []
     alerte_de_peremption = False
+    refus_convenu = False
     for chemin in _fichiers(racine, (".py",)):
         f = _analyser(chemin)
         if f is None:
@@ -622,6 +693,9 @@ def relever_appels_ia(
         if f.premier_appel:
             connecteurs += 1
             constats.extend(_constats_du_connecteur(f))
+        if f.redaction:
+            redacteurs.append(f)
+        refus_convenu = refus_convenu or f.marqueur_de_refus
         for ligne, quoi, date_et_source in f.litteraux:
             if not date_et_source:
                 constats.append(
@@ -637,6 +711,18 @@ def relever_appels_ia(
             datés.append(f)
         if any(_PEREMPTION.search(j) for j in f.jetons):
             alerte_de_peremption = True
+    if redacteurs and not refus_convenu:
+        for f in redacteurs:
+            constats.append(
+                _constat(
+                    "IA7",
+                    f.chemin,
+                    f.redaction,
+                    "traitement de rédaction par IA sans sortie de refus convenue : quand le "
+                    "modèle juge qu'aucune réponse ne convient, il l'écrit en prose, et ce "
+                    "commentaire part comme texte rédigé",
+                )
+            )
     if datés and not alerte_de_peremption:
         premier = datés[0]
         ligne = next(ligne for ligne, _, daté in premier.litteraux if daté)
@@ -696,9 +782,13 @@ def _ressemblance(a: str, b: str) -> float:
 
 def relever_banc(
     chemin: Path,
+    *,
+    taux_refus_max: float | None = None,
+    debuts_interdits: Sequence[str] = (),
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], int]:
     """Constats bloquants, notices non bloquantes et nombre de mesures d'un banc."""
     mesures, connexions = _lire_banc(chemin)
+    refus_par_traitement: dict[str, list[int]] = {}  # traitement → [refus, mesures]
     constats: list[dict[str, str]] = []
     notices: list[dict[str, str]] = []
 
@@ -712,6 +802,9 @@ def relever_banc(
         entree = str(m.get("entree") or "")
         sortie = str(m.get("sortie") or "")
         refus = m.get("refus") is True
+        compte = refus_par_traitement.setdefault(traitement, [0, 0])
+        compte[0] += int(refus)
+        compte[1] += 1
         regle, servi = m.get("modele_regle"), m.get("modele_servi")
         if regle:
             reglages.setdefault(traitement, set()).add(str(regle))
@@ -728,6 +821,36 @@ def relever_banc(
             constat(
                 "B2", i, f"« {traitement} » rend son entrée à l'identique (ressemblance "
                 f"≥ {SEUIL_RESSEMBLANCE:.2f}) : un repli a pris la place de la fonction",
+            )
+        if sortie.strip() and not refus:
+            if _COMMENTAIRE_DU_MODELE.match(sortie):
+                constat(
+                    "B5", i, f"« {traitement} » dépose un commentaire du modèle comme texte "
+                    f"rédigé (« {' '.join(sortie.split())[:40]} »)",
+                )
+            for debut in debuts_interdits:
+                if sortie.lstrip().casefold().startswith(debut.casefold()):
+                    constat(
+                        "B5", i, f"« {traitement} » ouvre sur « {debut} », un en-tête hors du "
+                        "texte demandé",
+                    )
+    for traitement, (n_refus, total) in sorted(refus_par_traitement.items()):
+        taux = n_refus / total
+        if taux_refus_max is not None and taux > taux_refus_max:
+            constats.append(
+                _constat(
+                    "B6", chemin, len(mesures), f"taux de refus de « {traitement} » : "
+                    f"{n_refus} sur {total} ({taux:.0%}), au-delà du seuil de "
+                    f"{taux_refus_max:.0%}",
+                )
+            )
+        elif n_refus and taux_refus_max is None:
+            notices.append(
+                {
+                    "skipped": f"{chemin} : « {traitement} » {n_refus} refus sur {total} "
+                    f"({taux:.0%}), aucun seuil fourni (`--taux-refus-max`), non jugé",
+                    "non_juge": str(chemin),
+                }
             )
     for j, c in enumerate(connexions, start=1):
         traitement = str(c.get("traitement") or "(sans nom)")
@@ -775,7 +898,13 @@ def _notices_hors_python(racine: Path) -> list[dict[str, str]]:
     return notices
 
 
-def run_appel_ia_gate(racine: Path, banc: Path | None = None) -> GateVerdict:
+def run_appel_ia_gate(
+    racine: Path,
+    banc: Path | None = None,
+    *,
+    taux_refus_max: float | None = None,
+    debuts_interdits: Sequence[str] = (),
+) -> GateVerdict:
     """P-06 : racine absente ou sans aucun appel d'IA ni littéral, et sans banc → SKIP tracé,
     jamais PASS. Un banc illisible lève ``BancIllisible`` : un banc demandé et non lu n'est
     pas un banc passé."""
@@ -785,7 +914,9 @@ def run_appel_ia_gate(racine: Path, banc: Path | None = None) -> GateVerdict:
     notices = [*illisibles, *_notices_hors_python(racine)]
     mesures = 0
     if banc is not None:
-        constats_banc, notices_banc, mesures = relever_banc(banc)
+        constats_banc, notices_banc, mesures = relever_banc(
+            banc, taux_refus_max=taux_refus_max, debuts_interdits=debuts_interdits
+        )
         constats += constats_banc
         notices += notices_banc
     if not constats and not mesure["connecteurs"] and not mesure["litteraux"] and not mesures:
@@ -806,36 +937,67 @@ def run_appel_ia_gate(racine: Path, banc: Path | None = None) -> GateVerdict:
     )
 
 
-_USAGE = "usage: python -m conductor.gates.appel_ia_gate <racine du code> [--banc <fichier.json>]"
+_USAGE = (
+    "usage: python -m conductor.gates.appel_ia_gate <racine du code> [--banc <fichier.json>] "
+    "[--taux-refus-max <0 à 1>] [--debut-interdit <texte>]…"
+)
 
 
-def _lire_argv(args: Sequence[str]) -> tuple[Path, Path | None] | None:
-    """(racine, banc) ; ``None`` si la ligne de commande n'est pas celle du gate."""
+@dataclass
+class _Ligne:
+    racine: Path
+    banc: Path | None = None
+    taux_refus_max: float | None = None
+    debuts_interdits: list[str] = field(default_factory=list)
+
+
+def _lire_argv(args: Sequence[str]) -> _Ligne | None:
+    """La ligne de commande lue ; ``None`` si ce n'est pas celle du gate."""
     positionnels: list[str] = []
-    banc: str | None = None
+    ligne = _Ligne(racine=Path())
     i = 0
     while i < len(args):
-        if args[i] == "--banc" and i + 1 < len(args):
-            banc = args[i + 1]
+        option = args[i]
+        valeur = args[i + 1] if i + 1 < len(args) else None
+        if option == "--banc" and valeur is not None:
+            ligne.banc = Path(valeur)
             i += 1
-        elif args[i].startswith("--"):
+        elif option == "--debut-interdit" and valeur is not None:
+            ligne.debuts_interdits.append(valeur)
+            i += 1
+        elif option == "--taux-refus-max" and valeur is not None:
+            try:
+                ligne.taux_refus_max = float(valeur)
+            except ValueError:
+                return None
+            if not 0 <= ligne.taux_refus_max <= 1:
+                return None
+            i += 1
+        elif option.startswith("--"):
             return None
         else:
-            positionnels.append(args[i])
+            positionnels.append(option)
         i += 1
     if len(positionnels) != 1:
         return None
-    return Path(positionnels[0]), Path(banc) if banc else None
+    ligne.racine = Path(positionnels[0])
+    return ligne
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Entrée CLI : ``python -m conductor.gates.appel_ia_gate <racine du code> [--banc <json>]``."""
+    """Entrée CLI : ``python -m conductor.gates.appel_ia_gate <racine du code> [--banc <json>]
+    [--taux-refus-max <0 à 1>] [--debut-interdit <texte>]…``."""
     lu = _lire_argv(list(sys.argv[1:] if argv is None else argv))
     if lu is None:
         print(_USAGE, file=sys.stderr)
         return 2
     try:
-        verdict = run_appel_ia_gate(*lu)
+        verdict = run_appel_ia_gate(
+            lu.racine,
+            lu.banc,
+            taux_refus_max=lu.taux_refus_max,
+            debuts_interdits=lu.debuts_interdits,
+        )
     except BancIllisible as exc:
         print(f"appel-ia gate: {exc}", file=sys.stderr)
         return 2

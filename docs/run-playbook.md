@@ -966,6 +966,13 @@ règle pour le modèle servi, et son arrêt se lit*.
   - **IA8, le test de connexion joue le modèle servi.** Le test de connexion d'un fournisseur d'IA
     joue le modèle réglé de CHAQUE traitement, un test par traitement, jamais le dernier modèle du
     catalogue. Sinon la clé et le modèle validés ne sont pas ceux de la production.
+  - **IA7, un traitement de rédaction convient d'une sortie de refus.** Quand le modèle juge
+    qu'aucune réponse ne convient, il doit pouvoir le dire sous une forme que le produit reconnaît :
+    une ligne marquée (`REFUS : <motif>`), lue AVANT tout dépôt, jamais un commentaire en prose.
+    Le produit reconnaît toujours la ligne, car un modèle peut refuser sans y avoir été invité ; la
+    consigne n'en ouvre l'usage qu'aux cas où personne ne lira la réponse (là où un humain relit,
+    un brouillon à corriger vaut mieux qu'un refus muet). Cette consigne se règle au plus juste :
+    trop large, elle fait refuser des cas qui ont une réponse.
 
   Mesure qui fait naître la discipline : le 22/11/2026, chez Produit-12, sans réglage d'effort ni de
   réflexion et avec `max_tokens` à 1 500, 15 rédactions réelles sur 20 s'arrêtaient à la limite et
@@ -975,7 +982,10 @@ règle pour le modèle servi, et son arrêt se lit*.
   d'entrée tel quel (similarité 0,94 à 1,00) : le connecteur rendait une chaîne vide sur toute
   erreur, sans trace, et le modèle partait, tandis que la statistique comptait 188 appels au
   fournisseur prévu ; le test de connexion jouait le dernier modèle du catalogue, la rédaction un
-  autre.
+  autre. Encore le même jour (TF-2775, RS-46), sans sortie de refus convenue, 7 rédactions réelles
+  sur 20 au banc déposaient le commentaire du modèle (« Pas de brouillon… ») comme texte rédigé,
+  plus 2 textes ouverts sur « Objet : » ; une consigne de refus trop large a fait passer les refus à
+  18 sur 20.
 
   Test : le gate `conductor/gates/appel_ia_gate.py` lit le code Python du produit, hors tests et
   migrations, et refuse en nommant la règle, la ligne et le remède. Il lit aussi un BANC : le
@@ -984,12 +994,16 @@ règle pour le modèle servi, et son arrêt se lit*.
   `test_connexion` (le modèle que chaque test de connexion a joué). La recette du produit écrit ce
   fichier ; le gate refuse sur B1 (sortie vide sans refus déclaré), B2 (sortie à 0,94 ou plus de son
   entrée : un repli a pris la place de la fonction), B3 (modèle servi différent du modèle réglé) et
-  B4 (test de connexion sur un autre modèle que celui du traitement). Un banc illisible rend
-  exit 2, jamais un PASS.
+  B4 (test de connexion sur un autre modèle que celui du traitement), B5 (commentaire du modèle
+  déposé comme texte rédigé, ou sortie ouverte sur un début interdit par `--debut-interdit "Objet :"`)
+  et B6 (taux de refus d'un traitement au-delà de `--taux-refus-max`, par exemple `0.2` ; sans seuil,
+  le taux se mesure et se dit « non jugé »). Un banc illisible rend exit 2, jamais un PASS. Le
+  taux de refus se mesure sur banc RÉEL avant la mise en production : c'est une dépense que le
+  porteur décide, pas un essai que la forge lance seule.
 
   ```bash
   uv run --project "<FORGE>" python -m conductor.gates.appel_ia_gate "<repo cible>/backend" \
-    --banc "<repo cible>/forge/banc-ia.json"
+    --banc "<repo cible>/forge/banc-ia.json" --taux-refus-max 0.2
   # attendu, connecteur réglé et arrêt traité : « appel-ia gate: PASS — N connecteur(s) jugé(s) »
   # attendu, connecteur sans réglage : exit 1 + « [IA2] <fichier>:<ligne> : … » et « remède : … »
   # attendu, aucun appel de fournisseur d'IA dans le code : exit 0 + « appel-ia gate: SKIP
@@ -1005,7 +1019,10 @@ règle pour le modèle servi, et son arrêt se lit*.
 
   Limites déclarées : le gate lit la présence d'un réglage, pas sa valeur ni son adéquation à
   chaque traitement ; il lit la présence d'un traitement de la troncature et du refus, pas le fait
-  qu'il lève un échec plutôt qu'il ne rende un texte ; il ne juge que le Python (un connecteur
+  qu'il lève un échec plutôt qu'il ne rende un texte ; il voit le nom ou la forme d'une ligne de
+  refus dans le code, pas qu'elle soit lue avant le dépôt (le banc B5 le prouve) ; il reconnaît
+  une consigne de rédaction à ses mots (« brouillon », « rédige », « réponse au message ») ; il
+  ne juge que le Python (un connecteur
   JavaScript ou TypeScript est signalé « non jugé »). Un connecteur dont le fournisseur s'appelle
   par un client maison non reconnu rend un SKIP. La mesure sur banc réel avant la mise en
   production reste due.
