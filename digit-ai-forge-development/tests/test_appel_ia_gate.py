@@ -4,13 +4,22 @@ fixture rouge (la forme du défaut mesuré chez Produit-12) et sa fixture verte 
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
+import json
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
 
-from conductor.gates.appel_ia_gate import _REMEDES, main, relever_appels_ia, run_appel_ia_gate
+from conductor.gates.appel_ia_gate import (
+    _REMEDES,
+    BancIllisible,
+    main,
+    relever_appels_ia,
+    run_appel_ia_gate,
+)
 
 # --- Les fixtures : le connecteur de Produit-12 tel qu'il a été mesuré, puis corrigé ----------
 
@@ -311,6 +320,278 @@ def test_chaine_qui_ressemble_a_un_modele_sans_l_etre_n_est_pas_signalee(
     assert run_appel_ia_gate(tmp_path).findings[0]["non_juge"] == "gate entier"
 
 
+# --- IA1 : le repli silencieux (TF-2766) ---------------------------------------------------
+
+REPLI_SILENCIEUX = '''\
+import anthropic
+
+_ECHECS = ("max_tokens", "refusal")
+
+
+def _appeler(client: anthropic.Anthropic, modele: str, consigne: str) -> str:
+    r = client.messages.create(
+        model=modele,
+        max_tokens=4000,
+        output_config={"effort": "low"},
+        messages=[{"role": "user", "content": consigne}],
+    )
+    if r.stop_reason in _ECHECS:
+        raise RuntimeError(r.stop_reason)
+    return str(r.content[0].text)
+
+
+def rediger(client: anthropic.Anthropic, modele: str, consigne: str) -> str:
+    try:
+        return _appeler(client, modele, consigne)
+    except Exception:
+        return ""
+'''
+
+
+def test_repli_qui_rend_une_chaine_vide_sans_trace_est_un_ECHEC(tmp_path: Path) -> None:
+    """188 brouillons de production étaient le modèle d'entrée : le connecteur rendait une chaîne
+    vide sur toute erreur, sans trace. Le repli se pose dans la fonction PUBLIQUE, pas dans celle
+    qui porte l'appel : le gate suit un niveau d'appel."""
+    _ecrire(tmp_path, "backend/app/fournisseurs/ia_claude.py", REPLI_SILENCIEUX)
+    verdict = run_appel_ia_gate(tmp_path)
+    assert verdict.passed is False
+    assert _regles(tmp_path) == ["IA1"]
+    ia1 = next(f for f in verdict.findings if f.get("regle") == "IA1")
+    assert ia1["ligne"] == "21"
+    assert "return ''" in ia1["issue"]
+    assert "tracer ET la compter" in ia1["remede"]
+
+
+def test_repli_par_pass_est_un_ECHEC(tmp_path: Path) -> None:
+    code = REPLI_SILENCIEUX.replace('        return ""', "        pass")
+    _ecrire(tmp_path, "app/ia.py", code)
+    verdict = run_appel_ia_gate(tmp_path)
+    assert next(f for f in verdict.findings if f.get("regle") == "IA1")["issue"].count("pass")
+
+
+def test_repli_qui_trace_est_accepte(tmp_path: Path) -> None:
+    """Le remède proposé (tracer le repli) fait passer le gate : une sortie de repli reste
+    possible, elle n'est plus silencieuse."""
+    code = REPLI_SILENCIEUX.replace(
+        '    except Exception:\n        return ""',
+        '    except Exception:\n        journal.warning("repli de rediger")\n        return ""',
+    ).replace("_ECHECS = (", "journal = logging.getLogger(__name__)\n_ECHECS = (").replace(
+        "import anthropic", "import logging\n\nimport anthropic", 1
+    )
+    _ecrire(tmp_path, "app/ia.py", code)
+    assert _regles(tmp_path) == []
+
+
+def test_repli_qui_compte_est_accepte(tmp_path: Path) -> None:
+    code = REPLI_SILENCIEUX.replace(
+        '    except Exception:\n        return ""',
+        '    except Exception:\n        compteurs.incr("repli_ia")\n        return ""',
+    )
+    _ecrire(tmp_path, "app/ia.py", code)
+    assert _regles(tmp_path) == []
+
+
+def test_repli_qui_releve_l_erreur_est_accepte(tmp_path: Path) -> None:
+    code = REPLI_SILENCIEUX.replace(
+        '    except Exception:\n        return ""',
+        '    except Exception as exc:\n        raise RedactionEchouee("echec") from exc',
+    )
+    _ecrire(tmp_path, "app/ia.py", code)
+    assert _regles(tmp_path) == []
+
+
+def test_une_exception_qui_n_entoure_aucun_appel_d_ia_n_est_pas_un_repli(tmp_path: Path) -> None:
+    """Un `except: return ""` autour d'un `json.loads` n'est pas le défaut mesuré."""
+    code = REPLI_SILENCIEUX + (
+        "\n\ndef lire(texte: str) -> dict:\n    import json\n    try:\n"
+        "        return json.loads(texte)\n    except ValueError:\n        return {}\n"
+    ).replace("dict:", "dict[str, str]:")
+    _ecrire(tmp_path, "app/ia.py", code)
+    lignes = [
+        f["ligne"] for f in run_appel_ia_gate(tmp_path).findings if f.get("regle") == "IA1"
+    ]
+    assert lignes == ["21"], "seul le repli de l'appel d'IA est relevé"
+
+
+# --- IA8 : le test de connexion (TF-2766) --------------------------------------------------
+
+TEST_DE_CONNEXION_FAUTIF = CONNECTEUR_CORRIGE + '''
+
+def tester_connexion(client: anthropic.Anthropic, catalogue: list[str]) -> bool:
+    r = client.messages.create(
+        model=catalogue[-1],
+        max_tokens=16,
+        output_config={"effort": "low"},
+        messages=[{"role": "user", "content": "ping"}],
+    )
+    return r.stop_reason == "end_turn"
+'''
+
+
+def test_test_de_connexion_qui_joue_le_dernier_modele_du_catalogue_est_un_ECHEC(
+    tmp_path: Path,
+) -> None:
+    """Le test de connexion validait le dernier modèle du catalogue, la rédaction en servait un
+    autre : la clé et le modèle testés n'étaient pas ceux de la production."""
+    _ecrire(tmp_path, "app/ia.py", TEST_DE_CONNEXION_FAUTIF)
+    verdict = run_appel_ia_gate(tmp_path)
+    ia8 = next(f for f in verdict.findings if f.get("regle") == "IA8")
+    assert "catalogue[-1]" in ia8["issue"]
+    assert verdict.passed is False
+
+
+def test_test_de_connexion_qui_joue_un_modele_ecrit_en_dur_est_un_ECHEC(tmp_path: Path) -> None:
+    code = TEST_DE_CONNEXION_FAUTIF.replace("catalogue[-1]", '"un-modele-en-dur"')
+    _ecrire(tmp_path, "app/ia.py", code)
+    assert "IA8" in _regles(tmp_path)
+
+
+def test_test_de_connexion_qui_joue_le_modele_du_traitement_passe(tmp_path: Path) -> None:
+    """Le remède du constat (jouer le modèle réglé du traitement) fait passer le gate."""
+    code = TEST_DE_CONNEXION_FAUTIF.replace("catalogue: list[str]", "modele_du_traitement: str")
+    code = code.replace("catalogue[-1]", "modele_du_traitement")
+    _ecrire(tmp_path, "app/ia.py", code)
+    assert _regles(tmp_path) == []
+
+
+# --- Le banc : ce que le fournisseur ACTIF a rendu (TF-2766) ---------------------------------
+
+MODELE_DE_REPONSE = (
+    "Bonjour, merci pour votre message. Nous avons bien reçu votre demande de devis pour la "
+    "chambre double du 14 au 18 mars et nous revenons vers vous sous 48 heures avec une "
+    "proposition détaillée, tarifs et conditions d'annulation compris. Cordialement, l'équipe."
+)
+BROUILLON_REEL = (
+    "Madame Durand, votre séjour du 14 au 18 mars est confirmé pour deux personnes. Le tarif "
+    "convenu est de 640 euros, acompte de 30 % à verser avant le 1er mars. Nous restons à "
+    "votre disposition pour toute précision. Bien à vous, Camille."
+)
+
+
+def _banc(racine: Path, mesures: Sequence[Mapping[str, object]],
+          connexions: list[dict[str, str]] | None = None) -> Path:
+    contenu = {"mesures": mesures, "test_connexion": connexions or []}
+    fichier = racine / "banc.json"
+    fichier.write_text(json.dumps(contenu), encoding="utf-8")
+    return fichier
+
+
+def _regles_du_banc(racine: Path, banc: Path) -> list[str]:
+    return sorted(f["regle"] for f in run_appel_ia_gate(racine, banc).findings if "regle" in f)
+
+
+def test_banc_dont_la_sortie_est_l_entree_est_un_ECHEC(tmp_path: Path) -> None:
+    """Mesure fondatrice : 188 brouillons de production, similarité 0,94 à 1,00 au modèle."""
+    banc = _banc(tmp_path, [{"traitement": "brouillon", "entree": MODELE_DE_REPONSE,
+                             "sortie": MODELE_DE_REPONSE}])
+    verdict = run_appel_ia_gate(tmp_path, banc)
+    assert verdict.passed is False
+    constat = next(f for f in verdict.findings if f.get("regle") == "B2")
+    assert "identique" in constat["issue"] and constat["ligne"] == "1"
+
+
+def test_banc_dont_la_sortie_ne_change_qu_un_mot_est_un_ECHEC(tmp_path: Path) -> None:
+    proche = MODELE_DE_REPONSE.replace("Cordialement", "Bien cordialement")
+    banc = _banc(tmp_path, [{"traitement": "brouillon", "entree": MODELE_DE_REPONSE,
+                             "sortie": proche}])
+    assert _regles_du_banc(tmp_path, banc) == ["B2"]
+
+
+def test_banc_dont_la_sortie_est_redigee_passe(tmp_path: Path) -> None:
+    banc = _banc(tmp_path, [{"traitement": "brouillon", "entree": MODELE_DE_REPONSE,
+                             "sortie": BROUILLON_REEL}])
+    verdict = run_appel_ia_gate(tmp_path, banc)
+    assert verdict.passed is True, verdict.findings
+    assert not verdict.findings[0].get("non_juge"), "un banc a été jugé : PASS, pas SKIP"
+
+
+def test_banc_a_sortie_vide_est_un_ECHEC_sauf_refus_declare(tmp_path: Path) -> None:
+    vide = {"traitement": "brouillon", "entree": MODELE_DE_REPONSE, "sortie": "  "}
+    assert _regles_du_banc(tmp_path, _banc(tmp_path, [vide])) == ["B1"]
+    refus = {**vide, "refus": True}
+    assert _regles_du_banc(tmp_path, _banc(tmp_path, [refus])) == []
+
+
+def test_banc_dont_le_modele_servi_n_est_pas_le_modele_regle_est_un_ECHEC(
+    tmp_path: Path,
+) -> None:
+    mesure = {"traitement": "brouillon", "entree": MODELE_DE_REPONSE, "sortie": BROUILLON_REEL,
+              "modele_regle": "modele-a", "modele_servi": "modele-b"}
+    assert _regles_du_banc(tmp_path, _banc(tmp_path, [mesure])) == ["B3"]
+    assert _regles_du_banc(
+        tmp_path, _banc(tmp_path, [{**mesure, "modele_servi": "modele-a"}])
+    ) == []
+
+
+def test_banc_sans_modele_servi_releve_est_signale_non_juge(tmp_path: Path) -> None:
+    mesure = {"traitement": "brouillon", "entree": MODELE_DE_REPONSE, "sortie": BROUILLON_REEL,
+              "modele_regle": "modele-a"}
+    verdict = run_appel_ia_gate(tmp_path, _banc(tmp_path, [mesure]))
+    assert verdict.passed is True
+    assert any("modele_servi" in f.get("skipped", "") for f in verdict.findings)
+
+
+def test_test_de_connexion_du_banc_doit_jouer_le_modele_regle_du_traitement(
+    tmp_path: Path,
+) -> None:
+    """Le test de connexion jouait le dernier modèle du catalogue, la rédaction un autre."""
+    mesure = {"traitement": "brouillon", "entree": MODELE_DE_REPONSE, "sortie": BROUILLON_REEL,
+              "modele_regle": "modele-a", "modele_servi": "modele-a"}
+    faux = _banc(tmp_path, [mesure], [{"traitement": "brouillon", "modele": "modele-z"}])
+    assert _regles_du_banc(tmp_path, faux) == ["B4"]
+    vrai = _banc(tmp_path, [mesure], [{"traitement": "brouillon", "modele": "modele-a"}])
+    assert _regles_du_banc(tmp_path, vrai) == []
+    inconnu = _banc(tmp_path, [mesure], [{"traitement": "classement", "modele": "modele-a"}])
+    assert _regles_du_banc(tmp_path, inconnu) == ["B4"]
+
+
+def test_banc_en_simple_liste_est_lu(tmp_path: Path) -> None:
+    fichier = tmp_path / "banc.json"
+    fichier.write_text(json.dumps([{"entree": "a b c d e f g", "sortie": "a b c d e f g"}]),
+                       encoding="utf-8")
+    assert _regles_du_banc(tmp_path, fichier) == ["B2"]
+
+
+def test_banc_illisible_n_est_jamais_un_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fichier = tmp_path / "banc.json"
+    fichier.write_text("{pas du json", encoding="utf-8")
+    with pytest.raises(BancIllisible):
+        run_appel_ia_gate(tmp_path, fichier)
+    assert main([str(tmp_path), "--banc", str(fichier)]) == 2
+    assert "banc illisible" in capsys.readouterr().err
+    forme = tmp_path / "forme.json"
+    forme.write_text('{"mesures": 3}', encoding="utf-8")
+    with pytest.raises(BancIllisible):
+        run_appel_ia_gate(tmp_path, forme)
+    assert main([str(tmp_path), "--banc", str(tmp_path / "absent.json")]) == 2
+
+
+def test_cli_banc_fail_nomme_la_mesure_et_le_remede(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    banc = _banc(tmp_path, [{"traitement": "brouillon", "entree": MODELE_DE_REPONSE,
+                             "sortie": MODELE_DE_REPONSE}])
+    assert main([str(tmp_path), "--banc", str(banc)]) == 1
+    err = capsys.readouterr().err
+    assert "[B2]" in err and "banc.json:1" in err and "remède :" in err and "ACTIF" in err
+
+
+def test_cli_banc_pass_compte_les_mesures(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    banc = _banc(tmp_path, [{"traitement": "brouillon", "entree": MODELE_DE_REPONSE,
+                             "sortie": BROUILLON_REEL}])
+    assert main([str(tmp_path), "--banc", str(banc)]) == 0
+    assert "1 mesure(s) de banc" in capsys.readouterr().out
+
+
+def test_cli_option_inconnue_est_un_usage(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["racine", "--inconnue"]) == 2
+    assert "usage:" in capsys.readouterr().err
+
+
 # --- CLI ---------------------------------------------------------------------------------
 
 
@@ -360,10 +641,13 @@ def _discipline() -> str:
 
 def test_le_playbook_exige_chaque_regle_que_le_gate_juge() -> None:
     discipline = _discipline()
-    for regle in ("IA2", "IA3", "IA4", "IA5", "IA6"):
+    for regle in ("IA1", "IA2", "IA3", "IA4", "IA5", "IA6", "IA8"):
         assert f"**{regle}," in discipline, f"{regle} manque à la consigne de construction"
         assert regle in _REMEDES, f"{regle} : le gate ne juge pas ce que le playbook dit"
-    assert "TF-2774" in discipline
+    for regle in ("B1", "B2", "B3", "B4"):
+        assert f"{regle} (" in discipline, f"{regle} : le banc est décrit au playbook"
+        assert regle in _REMEDES, f"{regle} : le gate ne juge pas ce que le playbook dit"
+    assert "TF-2774" in discipline and "TF-2766" in discipline
 
 
 def test_la_commande_du_playbook_est_celle_du_gate() -> None:
@@ -372,3 +656,9 @@ def test_la_commande_du_playbook_est_celle_du_gate() -> None:
     assert module is not None, "le playbook donne la commande du gate"
     assert importlib.util.find_spec(module.group(1)) is not None, "le module cité existe"
     assert module.group(1) == "conductor.gates.appel_ia_gate"
+    assert "--banc" in bloc and "--banc" in gate_source(), "playbook et gate alignés sur --banc"
+
+
+def gate_source() -> str:
+    module = importlib.import_module("conductor.gates.appel_ia_gate")
+    return Path(module.__file__ or "").read_text(encoding="utf-8")

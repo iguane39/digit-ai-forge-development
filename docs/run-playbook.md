@@ -959,17 +959,37 @@ règle pour le modèle servi, et son arrêt se lit*.
   - **IA6, alerte de péremption.** Une fonction compare cette date au jour et trace un
     avertissement au-delà d'un âge fixé (`verifier_peremption`). Une date que rien ne compare ne sert
     à rien.
+  - **IA1, un repli se montre.** Quand l'appel d'IA échoue, le connecteur relance l'erreur sous un
+    nom, ou la trace ET la compte comme repli. Il ne rend jamais une chaîne vide, ni l'entrée
+    reçue, comme si la fonction avait réussi : la statistique compterait un appel au fournisseur
+    prévu pour chaque repli, et personne ne le saurait.
+  - **IA8, le test de connexion joue le modèle servi.** Le test de connexion d'un fournisseur d'IA
+    joue le modèle réglé de CHAQUE traitement, un test par traitement, jamais le dernier modèle du
+    catalogue. Sinon la clé et le modèle validés ne sont pas ceux de la production.
 
   Mesure qui fait naître la discipline : le 22/11/2026, chez Produit-12, sans réglage d'effort ni de
   réflexion et avec `max_tokens` à 1 500, 15 rédactions réelles sur 20 s'arrêtaient à la limite et
   12 rendaient un texte vide, sans erreur ; `stop_reason` n'était jamais lu. En effort bas, 20 sur 20
-  aboutissaient. Le tarif et la liste des modèles étaient écrits en dur, sans date de source.
+  aboutissaient. Le tarif et la liste des modèles étaient écrits en dur, sans date de source. Le
+  même jour (TF-2766, RS-37), 188 brouillons rédigés en production en 14 jours étaient le modèle
+  d'entrée tel quel (similarité 0,94 à 1,00) : le connecteur rendait une chaîne vide sur toute
+  erreur, sans trace, et le modèle partait, tandis que la statistique comptait 188 appels au
+  fournisseur prévu ; le test de connexion jouait le dernier modèle du catalogue, la rédaction un
+  autre.
 
   Test : le gate `conductor/gates/appel_ia_gate.py` lit le code Python du produit, hors tests et
-  migrations, et refuse en nommant la règle, la ligne et le remède.
+  migrations, et refuse en nommant la règle, la ligne et le remède. Il lit aussi un BANC : le
+  fichier JSON de ce que le fournisseur ACTIF a rendu sur des entrées réelles ou représentatives
+  (`entree`, `sortie`, `traitement`, et si possible `modele_regle`, `modele_servi`, `refus`), plus
+  `test_connexion` (le modèle que chaque test de connexion a joué). La recette du produit écrit ce
+  fichier ; le gate refuse sur B1 (sortie vide sans refus déclaré), B2 (sortie à 0,94 ou plus de son
+  entrée : un repli a pris la place de la fonction), B3 (modèle servi différent du modèle réglé) et
+  B4 (test de connexion sur un autre modèle que celui du traitement). Un banc illisible rend
+  exit 2, jamais un PASS.
 
   ```bash
-  uv run --project "<FORGE>" python -m conductor.gates.appel_ia_gate "<repo cible>/backend"
+  uv run --project "<FORGE>" python -m conductor.gates.appel_ia_gate "<repo cible>/backend" \
+    --banc "<repo cible>/forge/banc-ia.json"
   # attendu, connecteur réglé et arrêt traité : « appel-ia gate: PASS — N connecteur(s) jugé(s) »
   # attendu, connecteur sans réglage : exit 1 + « [IA2] <fichier>:<ligne> : … » et « remède : … »
   # attendu, aucun appel de fournisseur d'IA dans le code : exit 0 + « appel-ia gate: SKIP

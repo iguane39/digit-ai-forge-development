@@ -23,6 +23,22 @@ et, sur tout le code hors tests et migrations,
 - IA5 : un identifiant de modèle ou un tarif écrit en dur sans date ni source à côté ;
 - IA6 : de tels littéraux datés sans aucune alerte de péremption nulle part dans le code.
 
+TF-2766 (Produit-12, RS-37, 22/11/2026) ajoute le repli et le banc. 188 brouillons rédigés en
+production en 14 jours étaient le modèle d'entrée tel quel (similarité 0,94 à 1,00) : le connecteur
+rendait une chaîne vide sur toute erreur, sans trace, et la statistique comptait 188 appels au
+fournisseur prévu. Le test de connexion jouait le dernier modèle du catalogue, la rédaction un
+autre. Le gate relève donc aussi, dans le code,
+
+- IA1 : un ``except`` qui avale l'erreur d'un appel d'IA sans la relancer, la tracer ni la compter ;
+- IA8 : un test de connexion qui joue un modèle choisi à la main (écrit en dur, ``modeles[-1]``,
+  ``max``) au lieu du modèle réglé d'un traitement ;
+
+et, sur un BANC (``--banc``, ce que le fournisseur ACTIF a rendu),
+
+- B1 : une sortie vide sans refus déclaré ; B2 : une sortie qui ressemble à son entrée à 0,94 ou
+  plus ; B3 : un modèle servi différent du modèle réglé ; B4 : un test de connexion qui ne joue
+  pas le modèle réglé du traitement.
+
 Ce que le gate ne juge pas (``non_juge``) : la valeur du réglage (un effort mal choisi passe), que
 le réglage soit propre à CHAQUE traitement, que le traitement d'une troncature ou d'un refus soit
 un échec tracé plutôt qu'un texte rendu, et les connecteurs écrits en TypeScript ou JavaScript.
@@ -32,11 +48,14 @@ La mesure sur banc réel reste due avant la mise en production.
 from __future__ import annotations
 
 import ast
+import difflib
+import json
 import re
 import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from conductor.contracts import GateVerdict
 
@@ -108,7 +127,46 @@ _PEREMPTION = re.compile(
     r"(?i)(?:^|_)(?:p[ée]remp\w*|perime[es]?|stale\w*|obsol\w+|outdated|vieill\w+)(?:_|$)"
 )
 
+# --- Repli silencieux et test de connexion (TF-2766) ------------------------------------------
+
+# Un segment de nom d'appel qui montre l'échec : journal, avertissement, compteur, trace.
+_TRACE = re.compile(
+    r"(?i)^(?:_?log\w*|journal\w*|warn\w*|error|exception|critical|capture_\w+|trac\w+"
+    r"|metric\w*|counter|compt\w+|incr\w*|inc|enregistr\w+)$"
+)
+_NOM_TEST_CONNEXION = re.compile(
+    r"(?i)(?:test|tester|verif\w*|verify|check|ping|sonder)\w*"
+    r"(?:connexion|connection|cle|key|fournisseur|provider)|(?:connexion|connection)\w*(?:test|check)"
+)
+
+# Mesuré chez Produit-12 : 188 brouillons de production à 0,94 à 1,00 de leur modèle d'entrée.
+SEUIL_RESSEMBLANCE = 0.94
+
 _REMEDES = {
+    "B1": (
+        "traiter une sortie vide comme un échec nommé, régler la réflexion et la limite de sortie "
+        "(IA2) puis rejouer le banc"
+    ),
+    "B2": (
+        "un repli ne livre jamais son entrée : le tracer et le compter (IA1), puis rejouer le "
+        "banc avec le fournisseur ACTIF"
+    ),
+    "B3": (
+        "relever le modèle servi dans la réponse du fournisseur, le comparer au réglage et le "
+        "tracer ; régler le traitement sur le modèle qui sert"
+    ),
+    "B4": (
+        "jouer, dans le test de connexion, le modèle réglé du traitement testé, un test par "
+        "traitement"
+    ),
+    "IA1": (
+        "relancer l'erreur sous un nom (`RedactionEchouee`), ou la tracer ET la compter comme "
+        "repli ; une sortie de repli ne ressemble jamais à une sortie réussie"
+    ),
+    "IA8": (
+        "jouer, dans le test de connexion, le modèle réglé du traitement testé (celui que la "
+        "production sert), un test par traitement"
+    ),
     "IA2": (
         "régler l'effort ou la réflexion de chaque traitement pour le modèle servi (paramètre "
         "que l'API de ce modèle offre, relu à la date du jour), puis mesurer un banc : aucune "
@@ -139,6 +197,8 @@ class _Fichier:
     jetons: set[str] = field(default_factory=set)
     arrets_traites: set[str] = field(default_factory=set)
     litteraux: list[tuple[int, str, bool]] = field(default_factory=list)  # (ligne, quoi, daté)
+    replis: list[tuple[int, str]] = field(default_factory=list)  # (ligne, forme du repli)
+    tests_de_connexion: list[tuple[int, str]] = field(default_factory=list)  # (ligne, modèle)
 
 
 def _constat(regle: str, fichier: Path, ligne: int, issue: str) -> dict[str, str]:
@@ -254,19 +314,131 @@ def _arrets_traites(arbre: ast.AST) -> set[str]:
     return traitees
 
 
+def _est_appel_ia(n: ast.AST, docstrings: set[int]) -> bool:
+    """Un appel de client d'IA, ou l'adresse d'un fournisseur (appel HTTP direct)."""
+    if isinstance(n, ast.Call):
+        return bool(_APPEL_IA.search(_nom_pointe(n.func)))
+    return (
+        isinstance(n, ast.Constant)
+        and isinstance(n.value, str)
+        and id(n) not in docstrings
+        and len(n.value) < 300
+        and bool(_URL_FOURNISSEUR.search(n.value))
+    )
+
+
 def _premier_appel(arbre: ast.AST, docstrings: set[int]) -> int:
     """Ligne du premier appel de fournisseur d'IA du fichier, 0 s'il n'y en a pas."""
-    lignes: list[int] = []
-    for n in ast.walk(arbre):
-        if isinstance(n, ast.Call) and _APPEL_IA.search(_nom_pointe(n.func)) or (
-            isinstance(n, ast.Constant)
-            and isinstance(n.value, str)
-            and id(n) not in docstrings
-            and len(n.value) < 300
-            and _URL_FOURNISSEUR.search(n.value)
-        ):
-            lignes.append(n.lineno)
+    lignes = [
+        getattr(n, "lineno", 0) for n in ast.walk(arbre) if _est_appel_ia(n, docstrings)
+    ]
     return min(lignes) if lignes else 0
+
+
+def _fonctions_appelantes(arbre: ast.AST, docstrings: set[int]) -> set[str]:
+    """Noms des fonctions qui appellent un fournisseur d'IA, directement ou par une autre
+    fonction du même fichier (jusqu'à trois niveaux) : le repli d'un connecteur se pose
+    souvent dans la fonction publique, pas dans celle qui porte l'appel."""
+    fonctions = [
+        f for f in ast.walk(arbre) if isinstance(f, ast.FunctionDef | ast.AsyncFunctionDef)
+    ]
+    appelantes = {
+        f.name for f in fonctions if any(_est_appel_ia(x, docstrings) for x in ast.walk(f))
+    }
+    for _ in range(3):
+        plus = {
+            f.name
+            for f in fonctions
+            if any(
+                isinstance(x, ast.Call) and _nom_pointe(x.func).rsplit(".", 1)[-1] in appelantes
+                for x in ast.walk(f)
+            )
+        }
+        if plus <= appelantes:
+            break
+        appelantes |= plus
+    return appelantes
+
+
+def _touche_l_ia(n: ast.AST, appelantes: set[str], docstrings: set[int]) -> bool:
+    return any(
+        _est_appel_ia(x, docstrings)
+        or (isinstance(x, ast.Call) and _nom_pointe(x.func).rsplit(".", 1)[-1] in appelantes)
+        for x in ast.walk(n)
+    )
+
+
+def _est_trace(n: ast.AST) -> bool:
+    """Un échec se montre : il est relancé, ou tracé, ou compté."""
+    for x in ast.walk(n):
+        if isinstance(x, ast.Raise):
+            return True
+        if isinstance(x, ast.Call) and any(
+            _TRACE.match(segment) for segment in _nom_pointe(x.func).split(".")
+        ):
+            return True
+    return False
+
+
+def _replis_silencieux(
+    arbre: ast.AST, docstrings: set[int], appelantes: set[str]
+) -> list[tuple[int, str]]:
+    """(ligne, forme) de chaque handler qui avale l'erreur d'un appel d'IA sans la montrer."""
+    trouves: list[tuple[int, str]] = []
+    for t in ast.walk(arbre):
+        if not isinstance(t, ast.Try) or not any(
+            _touche_l_ia(s, appelantes, docstrings) for s in t.body
+        ):
+            continue
+        for h in t.handlers:
+            if any(_est_trace(s) for s in h.body):
+                continue
+            retours = [x for s in h.body for x in ast.walk(s) if isinstance(x, ast.Return)]
+            forme = ast.unparse(retours[0]) if retours else "pass"
+            trouves.append((h.lineno, forme[:60]))
+    return trouves
+
+
+def _modele_de_l_appel(appel: ast.Call) -> ast.expr | None:
+    for mot in appel.keywords:
+        if mot.arg in ("model", "modele"):
+            return mot.value
+    for d in ast.walk(appel):
+        if isinstance(d, ast.Dict):
+            for cle, valeur in zip(d.keys, d.values, strict=True):
+                if isinstance(cle, ast.Constant) and cle.value == "model":
+                    return valeur
+    return None
+
+
+def _modele_choisi_a_la_main(valeur: ast.expr) -> bool:
+    """Le modèle d'un test de connexion ne vient pas du réglage d'un traitement quand il est écrit
+    en dur, tiré d'une liste par son rang (``modeles[-1]``) ou choisi par ``max``/``sorted``."""
+    if isinstance(valeur, ast.Constant):
+        return isinstance(valeur.value, str)
+    if isinstance(valeur, ast.Subscript):
+        rang = valeur.slice
+        return isinstance(rang, ast.Constant | ast.UnaryOp)
+    if isinstance(valeur, ast.Call):
+        return _nom_pointe(valeur.func).rsplit(".", 1)[-1] in ("max", "min", "sorted", "next")
+    return False
+
+
+def _tests_de_connexion(arbre: ast.AST) -> list[tuple[int, str]]:
+    """(ligne, expression) du modèle joué par un test de connexion qui ne le tient pas d'un
+    traitement."""
+    trouves: list[tuple[int, str]] = []
+    for f in ast.walk(arbre):
+        if not isinstance(f, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        if not _NOM_TEST_CONNEXION.search(f.name):
+            continue
+        for x in ast.walk(f):
+            if isinstance(x, ast.Call) and _APPEL_IA.search(_nom_pointe(x.func)):
+                modele = _modele_de_l_appel(x)
+                if modele is not None and _modele_choisi_a_la_main(modele):
+                    trouves.append((x.lineno, ast.unparse(modele)[:60]))
+    return trouves
 
 
 def _parents(arbre: ast.AST) -> dict[ast.AST, ast.AST]:
@@ -352,12 +524,16 @@ def _analyser(chemin: Path) -> _Fichier | None:
     except SyntaxError:
         return None
     docstrings = _docstrings(arbre)
+    premier_appel = _premier_appel(arbre, docstrings)
+    appelantes = _fonctions_appelantes(arbre, docstrings) if premier_appel else set()
     return _Fichier(
         chemin=chemin,
-        premier_appel=_premier_appel(arbre, docstrings),
+        premier_appel=premier_appel,
         jetons=_jetons(arbre, docstrings),
         arrets_traites=_arrets_traites(arbre),
         litteraux=_litteraux(arbre, docstrings, texte.splitlines()),
+        replis=_replis_silencieux(arbre, docstrings, appelantes) if premier_appel else [],
+        tests_de_connexion=_tests_de_connexion(arbre) if premier_appel else [],
     )
 
 
@@ -366,6 +542,26 @@ def _analyser(chemin: Path) -> _Fichier | None:
 
 def _constats_du_connecteur(f: _Fichier) -> list[dict[str, str]]:
     constats: list[dict[str, str]] = []
+    for ligne, forme in f.replis:
+        constats.append(
+            _constat(
+                "IA1",
+                f.chemin,
+                ligne,
+                f"l'erreur d'un appel d'IA est avalée sans trace ni échec (`{forme}`) : un repli "
+                "silencieux remplace la fonction, et la production ne le voit pas",
+            )
+        )
+    for ligne, modele in f.tests_de_connexion:
+        constats.append(
+            _constat(
+                "IA8",
+                f.chemin,
+                ligne,
+                f"le test de connexion joue `{modele}`, un modèle choisi à la main : il valide "
+                "un autre modèle que celui que chaque traitement sert",
+            )
+        )
     if not f.jetons & _REGLAGES:
         constats.append(
             _constat(
@@ -461,6 +657,104 @@ def relever_appels_ia(
     )
 
 
+# --- Le banc : ce que le fournisseur ACTIF a rendu (TF-2766) ---------------------------------
+
+
+class BancIllisible(ValueError):
+    """Le fichier de banc est illisible ou n'a pas la forme attendue."""
+
+
+def _lire_banc(chemin: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Les mesures et les tests de connexion d'un banc JSON : une liste de mesures, ou un objet
+    ``{"mesures": [...], "test_connexion": [...]}``."""
+    try:
+        brut = json.loads(chemin.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BancIllisible(f"banc illisible : {chemin} ({exc})") from exc
+    connexions: object = []
+    if isinstance(brut, dict):
+        mesures: object = brut.get("mesures")
+        connexions = brut.get("test_connexion", [])
+    else:
+        mesures = brut
+    if not isinstance(mesures, list) or not isinstance(connexions, list):
+        raise BancIllisible(f"banc illisible : {chemin} (une liste de mesures est attendue)")
+    if not all(isinstance(m, dict) for m in [*mesures, *connexions]):
+        raise BancIllisible(f"banc illisible : {chemin} (chaque mesure est un objet)")
+    return mesures, connexions
+
+
+def _ressemblance(a: str, b: str) -> float:
+    a, b = " ".join(a.split())[:4000], " ".join(b.split())[:4000]
+    if not a or not b:
+        return 0.0
+    comparaison = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if comparaison.real_quick_ratio() < SEUIL_RESSEMBLANCE:
+        return 0.0
+    return comparaison.ratio()
+
+
+def relever_banc(
+    chemin: Path,
+) -> tuple[list[dict[str, str]], list[dict[str, str]], int]:
+    """Constats bloquants, notices non bloquantes et nombre de mesures d'un banc."""
+    mesures, connexions = _lire_banc(chemin)
+    constats: list[dict[str, str]] = []
+    notices: list[dict[str, str]] = []
+
+    def constat(regle: str, i: int, issue: str, objet: str = "mesure") -> None:
+        constats.append(_constat(regle, chemin, i, f"{objet} {i} : {issue}"))
+
+    reglages: dict[str, set[str]] = {}
+    sans_modele_servi = 0
+    for i, m in enumerate(mesures, start=1):
+        traitement = str(m.get("traitement") or "(sans nom)")
+        entree = str(m.get("entree") or "")
+        sortie = str(m.get("sortie") or "")
+        refus = m.get("refus") is True
+        regle, servi = m.get("modele_regle"), m.get("modele_servi")
+        if regle:
+            reglages.setdefault(traitement, set()).add(str(regle))
+        if regle and servi and regle != servi:
+            constat(
+                "B3", i, f"« {traitement} » est réglé sur `{regle}` mais le fournisseur a servi "
+                f"`{servi}`",
+            )
+        elif regle and not servi:
+            sans_modele_servi += 1
+        if not sortie.strip() and not refus:
+            constat("B1", i, f"« {traitement} » rend une sortie vide, sans refus déclaré")
+        elif sortie.strip() and _ressemblance(entree, sortie) >= SEUIL_RESSEMBLANCE:
+            constat(
+                "B2", i, f"« {traitement} » rend son entrée à l'identique (ressemblance "
+                f"≥ {SEUIL_RESSEMBLANCE:.2f}) : un repli a pris la place de la fonction",
+            )
+    for j, c in enumerate(connexions, start=1):
+        traitement = str(c.get("traitement") or "(sans nom)")
+        joue = str(c.get("modele") or "")
+        regles = reglages.get(traitement)
+        if not regles:
+            constat(
+                "B4", j, f"« {traitement} » n'a aucune mesure réglée à laquelle se comparer",
+                "test de connexion",
+            )
+        elif joue not in regles:
+            constat(
+                "B4", j, f"« {traitement} » joue `{joue}`, le traitement est réglé sur "
+                f"`{', '.join(sorted(regles))}`",
+                "test de connexion",
+            )
+    if sans_modele_servi:
+        notices.append(
+            {
+                "skipped": f"{chemin} : {sans_modele_servi} mesure(s) sans `modele_servi` relevé "
+                "dans la réponse du fournisseur, le modèle réellement servi n'est pas comparé",
+                "non_juge": str(chemin),
+            }
+        )
+    return constats, notices, len(mesures)
+
+
 def _non_juge(motif: str) -> GateVerdict:
     return GateVerdict(
         gate="appel-ia", passed=True, findings=[{"skipped": motif, "non_juge": _GATE_ENTIER}]
@@ -481,13 +775,20 @@ def _notices_hors_python(racine: Path) -> list[dict[str, str]]:
     return notices
 
 
-def run_appel_ia_gate(racine: Path) -> GateVerdict:
-    """P-06 : racine absente ou sans aucun appel d'IA ni littéral → SKIP tracé, jamais PASS."""
+def run_appel_ia_gate(racine: Path, banc: Path | None = None) -> GateVerdict:
+    """P-06 : racine absente ou sans aucun appel d'IA ni littéral, et sans banc → SKIP tracé,
+    jamais PASS. Un banc illisible lève ``BancIllisible`` : un banc demandé et non lu n'est
+    pas un banc passé."""
     if not racine.exists():
         return _non_juge(f"racine absente : {racine}")
     constats, illisibles, mesure = relever_appels_ia(racine)
     notices = [*illisibles, *_notices_hors_python(racine)]
-    if not constats and not mesure["connecteurs"] and not mesure["litteraux"]:
+    mesures = 0
+    if banc is not None:
+        constats_banc, notices_banc, mesures = relever_banc(banc)
+        constats += constats_banc
+        notices += notices_banc
+    if not constats and not mesure["connecteurs"] and not mesure["litteraux"] and not mesures:
         motif = "aucun appel de fournisseur d'IA dans le code Python"
         if notices:
             motif += f" ({len(notices)} fichier(s) non jugé(s) : JS, TS ou illisible)"
@@ -496,28 +797,59 @@ def run_appel_ia_gate(racine: Path) -> GateVerdict:
     return GateVerdict(
         gate="appel-ia",
         passed=not bloquants,
-        findings=[*constats, *notices, {"connecteurs": str(mesure["connecteurs"])}],
+        findings=[
+            *constats,
+            *notices,
+            {"connecteurs": str(mesure["connecteurs"]), "mesures": str(mesures)},
+        ],
         log_ref=str(racine),
     )
 
 
+_USAGE = "usage: python -m conductor.gates.appel_ia_gate <racine du code> [--banc <fichier.json>]"
+
+
+def _lire_argv(args: Sequence[str]) -> tuple[Path, Path | None] | None:
+    """(racine, banc) ; ``None`` si la ligne de commande n'est pas celle du gate."""
+    positionnels: list[str] = []
+    banc: str | None = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--banc" and i + 1 < len(args):
+            banc = args[i + 1]
+            i += 1
+        elif args[i].startswith("--"):
+            return None
+        else:
+            positionnels.append(args[i])
+        i += 1
+    if len(positionnels) != 1:
+        return None
+    return Path(positionnels[0]), Path(banc) if banc else None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Entrée CLI : ``python -m conductor.gates.appel_ia_gate <racine du code>``."""
-    args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 1:
-        print("usage: python -m conductor.gates.appel_ia_gate <racine du code>", file=sys.stderr)
+    """Entrée CLI : ``python -m conductor.gates.appel_ia_gate <racine du code> [--banc <json>]``."""
+    lu = _lire_argv(list(sys.argv[1:] if argv is None else argv))
+    if lu is None:
+        print(_USAGE, file=sys.stderr)
         return 2
-    verdict = run_appel_ia_gate(Path(args[0]))
+    try:
+        verdict = run_appel_ia_gate(*lu)
+    except BancIllisible as exc:
+        print(f"appel-ia gate: {exc}", file=sys.stderr)
+        return 2
     notices = [f["skipped"] for f in verdict.findings if "non_juge" in f]
     if verdict.passed:
         entier = [f["skipped"] for f in verdict.findings if f.get("non_juge") == _GATE_ENTIER]
         if entier:
             print(f"appel-ia gate: SKIP (non jugé) — {' ; '.join(entier)}")
         else:
-            connecteurs = next(
-                (f["connecteurs"] for f in verdict.findings if "connecteurs" in f), "0"
-            )
-            print(f"appel-ia gate: PASS — {connecteurs} connecteur(s) jugé(s)")
+            comptes = next((f for f in verdict.findings if "connecteurs" in f), {})
+            mesures = comptes.get("mesures", "0")
+            banc = f", {mesures} mesure(s) de banc" if mesures != "0" else ""
+            connecteurs = comptes.get("connecteurs", "0")
+            print(f"appel-ia gate: PASS — {connecteurs} connecteur(s) jugé(s){banc}")
             for notice in notices:
                 print(f"  non jugé : {notice}")
         return 0
