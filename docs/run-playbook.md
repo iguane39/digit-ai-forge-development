@@ -349,7 +349,9 @@ onzième est entrée le 14/09/2026, décidée par l'étude d'opportunité « soc
 l'environnement de test et l'image servie*, jumelle de la règle O-10 d'`oracle-ops.mjs`
 (forge-ops) qui verrouille le manifeste SERVI à l'empreinte. Une treizième est entrée le
 05/11/2026, mesurée chez Produit-86 (TF-2172) — *une saisie refusée se dit sous son champ*.
-**Treize disciplines à ce jour.**
+Une quatorzième est entrée le 22/11/2026, mesurée chez Produit-12 (TF-2774) — *un appel d'IA se
+règle pour le modèle servi, et son arrêt se lit*.
+**Quatorze disciplines à ce jour.**
 
 - **Frontière démo/production.** Tout artefact de démonstration (fixtures, comptes, données
   simulées, endpoints de peuplement) vit derrière un drapeau d'environnement explicite
@@ -934,6 +936,59 @@ l'environnement de test et l'image servie*, jumelle de la règle O-10 d'`oracle-
   écran au plus, et ne juge ni la justesse de l'exemple ni le ton du message. Le gate repère un
   formulaire par la balise `<form` dans les gabarits et les composants : un formulaire construit
   sans cette balise lui échappe et rend un SKIP « aucun formulaire ».
+
+- **Un appel d'IA se règle pour le modèle servi, et son arrêt se lit (TF-2774, 22/11/2026).**
+  Un connecteur écrit pour un modèle ancien ne se reporte pas tel quel sur un modèle récent : celui-ci
+  peut réfléchir par défaut, et la réflexion consomme la même limite de sortie que le texte. Le
+  gabarit d'un connecteur d'IA exige, pour chaque traitement (une rédaction, une classification et
+  une extraction ne se règlent pas pareil) :
+
+  - **IA2, effort et réflexion réglés.** L'appel pose le paramètre d'effort ou de réflexion que
+    l'API du modèle servi offre, et la limite de sortie qui en tient compte. Ces paramètres changent
+    d'un modèle à l'autre : on relit la page du fournisseur le jour de l'écriture. Pour l'API
+    Messages d'Anthropic, le skill `claude-api` du poste donnait le 03/11/2026 `output_config.effort`
+    et `thinking: {type: "adaptive"}` ; la valeur choisie se prouve sur un banc, jamais par défaut.
+  - **IA3, arrêt lu.** Chaque réponse est lue par son `stop_reason` (`finish_reason` chez OpenAI,
+    `finishReason` chez Gemini), et ce motif d'arrêt est tracé.
+  - **IA4, troncature et refus traités comme des échecs.** `max_tokens` et `refusal` ne rendent
+    jamais un texte : ils lèvent un échec nommé, tracé et compté, que l'appelant sait montrer. Une
+    réponse coupée se confondrait sinon avec une réponse finie, et un texte vide avec un résultat.
+  - **IA5, valeur périssable datée et sourcée.** La règle « données volatiles en base » reste la
+    règle. Si un identifiant de modèle ou un tarif doit rester en dur (valeur de repli), il porte au-dessus
+    de lui sa source et sa date de relevé : `# source : <adresse>, lue le AAAA-MM-JJ`.
+  - **IA6, alerte de péremption.** Une fonction compare cette date au jour et trace un
+    avertissement au-delà d'un âge fixé (`verifier_peremption`). Une date que rien ne compare ne sert
+    à rien.
+
+  Mesure qui fait naître la discipline : le 22/11/2026, chez Produit-12, sans réglage d'effort ni de
+  réflexion et avec `max_tokens` à 1 500, 15 rédactions réelles sur 20 s'arrêtaient à la limite et
+  12 rendaient un texte vide, sans erreur ; `stop_reason` n'était jamais lu. En effort bas, 20 sur 20
+  aboutissaient. Le tarif et la liste des modèles étaient écrits en dur, sans date de source.
+
+  Test : le gate `conductor/gates/appel_ia_gate.py` lit le code Python du produit, hors tests et
+  migrations, et refuse en nommant la règle, la ligne et le remède.
+
+  ```bash
+  uv run --project "<FORGE>" python -m conductor.gates.appel_ia_gate "<repo cible>/backend"
+  # attendu, connecteur réglé et arrêt traité : « appel-ia gate: PASS — N connecteur(s) jugé(s) »
+  # attendu, connecteur sans réglage : exit 1 + « [IA2] <fichier>:<ligne> : … » et « remède : … »
+  # attendu, aucun appel de fournisseur d'IA dans le code : exit 0 + « appel-ia gate: SKIP
+  # (non jugé) — … », jamais « PASS »
+  ```
+
+  La recette joue le double sens : le connecteur mesuré chez Produit-12 est refusé (IA2 et IA3), sa
+  version corrigée passe.
+
+  ```bash
+  uv run python -m pytest tests/test_appel_ia_gate.py
+  ```
+
+  Limites déclarées : le gate lit la présence d'un réglage, pas sa valeur ni son adéquation à
+  chaque traitement ; il lit la présence d'un traitement de la troncature et du refus, pas le fait
+  qu'il lève un échec plutôt qu'il ne rende un texte ; il ne juge que le Python (un connecteur
+  JavaScript ou TypeScript est signalé « non jugé »). Un connecteur dont le fournisseur s'appelle
+  par un client maison non reconnu rend un SKIP. La mesure sur banc réel avant la mise en
+  production reste due.
 
 ## Quand lire les détails
 - **Phases A→E, classification de pièces jointes, sections pilote** → [conductor-run-playbook](conductor-run-playbook.md).

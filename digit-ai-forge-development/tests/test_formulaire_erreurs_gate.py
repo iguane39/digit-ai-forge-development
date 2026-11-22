@@ -578,10 +578,10 @@ def test_la_commande_du_playbook_est_celle_du_gate() -> None:
         assert option in bloc and option in gate_source(), f"{option} : playbook et gate alignés"
 
 
-def test_les_treize_disciplines_sont_comptees() -> None:
+def test_les_disciplines_sont_comptees() -> None:
     texte = _PLAYBOOK.read_text(encoding="utf-8")
-    assert "**Treize disciplines à ce jour.**" in texte
-    assert "**Douze disciplines à ce jour.**" not in texte
+    assert "**Quatorze disciplines à ce jour.**" in texte
+    assert "**Treize disciplines à ce jour.**" not in texte
 
 
 def gate_source() -> str:
