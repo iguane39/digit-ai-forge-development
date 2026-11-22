@@ -580,8 +580,8 @@ def test_la_commande_du_playbook_est_celle_du_gate() -> None:
 
 def test_les_disciplines_sont_comptees() -> None:
     texte = _PLAYBOOK.read_text(encoding="utf-8")
-    assert "**Quatorze disciplines à ce jour.**" in texte
-    assert "**Treize disciplines à ce jour.**" not in texte
+    assert "**Quinze disciplines à ce jour.**" in texte
+    assert "**Quatorze disciplines à ce jour.**" not in texte
 
 
 def gate_source() -> str:

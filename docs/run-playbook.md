@@ -351,7 +351,9 @@ l'environnement de test et l'image servie*, jumelle de la règle O-10 d'`oracle-
 05/11/2026, mesurée chez Produit-86 (TF-2172) — *une saisie refusée se dit sous son champ*.
 Une quatorzième est entrée le 22/11/2026, mesurée chez Produit-12 (TF-2774) — *un appel d'IA se
 règle pour le modèle servi, et son arrêt se lit*.
-**Quatorze disciplines à ce jour.**
+Une quinzième l'a rejointe le même jour, mesurée chez Produit-12 (TF-2772) — *un simulateur
+rejoue le réel*.
+**Quinze disciplines à ce jour.**
 
 - **Frontière démo/production.** Tout artefact de démonstration (fixtures, comptes, données
   simulées, endpoints de peuplement) vit derrière un drapeau d'environnement explicite
@@ -1026,6 +1028,68 @@ règle pour le modèle servi, et son arrêt se lit*.
   JavaScript ou TypeScript est signalé « non jugé »). Un connecteur dont le fournisseur s'appelle
   par un client maison non reconnu rend un SKIP. La mesure sur banc réel avant la mise en
   production reste due.
+
+- **Un simulateur rejoue le réel, il ne le nettoie pas (TF-2772, 22/11/2026).** Un fournisseur
+  simulé (mail, IA, paiement, stockage) sert aux tests parce que le réel coûte ou n'est pas
+  disponible. Il ne vaut que s'il produit les formats que le réel produit : un simulateur plus
+  propre que son homologue fait passer des tests sur un format que la production ne verra jamais.
+  Chaque simulateur du produit est donc ancré à des échantillons réels anonymisés de son
+  homologue, et une recette compare les deux sur les mêmes champs. Dans un dossier
+  `echantillons_reels/` (par exemple `backend/tests/echantillons_reels/`), le produit dépose pour
+  chaque fournisseur `<fournisseur>.reel.json` (la liste des échantillons réels) et la recette
+  écrit `<fournisseur>.simule.json` (ce que le simulateur rend sur les mêmes champs). Le simulateur
+  `mail_simule.py` simule le fournisseur `mail`.
+
+  - **S1, un simulateur a ses échantillons réels.** Un module dont le nom porte `simule`,
+    `simulated`, `simulateur`, `fake`, `fictif`, `mock` ou `stub` n'existe pas sans
+    `<fournisseur>.reel.json` : on relève dans la production les échantillons de chaque variante
+    vue, pas un seul cas heureux.
+  - **S2, la recette écrit les sorties du simulateur.** Un échantillon réel sans
+    `<fournisseur>.simule.json` ne compare rien.
+  - **S3, aucun format que le réel ne produit pas.** Le mail simulé écrivait une date ISO, OVH rend
+    l'en-tête `Date` en RFC 2822.
+  - **S4, chaque variante du réel est produite.** Champ vide, adresse avec nom, fuseau, parenthèse
+    de commentaire : une variante que le simulateur ne rend jamais n'est éprouvée par aucun test.
+  - **S5, mêmes champs.** Ni champ en moins, ni champ inventé.
+  - **S6, autant de domaines que le réel.** Une agence en a deux : un test de la règle d'échange
+    interne qui prend un collègue du seul domaine de la boîte laisse la règle sans épreuve.
+  - **S7, des échantillons anonymisés.** Les adresses gardent leur forme et leur nombre de domaines
+    distincts, sur des domaines réservés (`agence-a.example`, `.invalid`, `.test`) : un échantillon
+    n'entre au dépôt qu'ainsi.
+
+  Mesure qui fait naître la discipline : le 22/11/2026, chez Produit-12 (RS-43), le mail simulé
+  portait une date ISO quand OVH rend l'en-tête `Date` en RFC 2822 : la statistique des mails reçus
+  valait 0 en production, et le test passait. Le test de la règle d'échange interne prenait un
+  collègue du domaine de la boîte quand l'agence en a deux : 41 brouillons sur 188 sont partis vers
+  des collègues.
+
+  Test : le gate `conductor/gates/simulateur_fidele_gate.py` compare les FORMATS (la valeur change,
+  la forme non : date ISO, date RFC 2822, adresse, adresse avec nom, vide, nul…) champ par champ, et
+  le nombre de domaines d'adresse. Il refuse en nommant la règle, le champ et le remède.
+
+  ```bash
+  uv run --project "<FORGE>" python -m conductor.gates.simulateur_fidele_gate "<repo cible>"
+  # une paire isolée : --reel <échantillons réels> --simule <sorties du simulateur>
+  uv run --project "<FORGE>" python -m conductor.gates.simulateur_fidele_gate \
+    --reel "<échantillons>.reel.json" --simule "<sorties>.simule.json"
+  # attendu, simulateur fidèle : « simulateur-fidele gate: PASS — N simulateur(s), M champ(s) »
+  # attendu, date ISO contre RFC 2822 : exit 1 + « [S3] … « date » : … » et « remède : … »
+  # attendu, aucun simulateur dans le code : exit 0 + « simulateur-fidele gate: SKIP (non jugé) »
+  # attendu, échantillons illisibles : exit 2, jamais un PASS
+  ```
+
+  La recette joue le double sens : le simulateur à la date ISO et au collègue d'un seul domaine est
+  refusé, le même simulateur rendu fidèle passe.
+
+  ```bash
+  uv run python -m pytest tests/test_simulateur_fidele_gate.py
+  ```
+
+  Limites déclarées : seul le FORMAT se compare, jamais la valeur ; un format absent des
+  échantillons reste invisible, donc leur représentativité est une affaire du produit (une variante
+  que la production n'a pas encore montrée n'est pas jugée) ; l'anonymisation n'est jugée que sur
+  les adresses ; un simulateur dont le nom ne porte aucun des mots ci-dessus n'est pas reconnu et
+  rend un SKIP ; la comparaison suppose des sorties en JSON, le produit écrit la conversion.
 
 ## Quand lire les détails
 - **Phases A→E, classification de pièces jointes, sections pilote** → [conductor-run-playbook](conductor-run-playbook.md).

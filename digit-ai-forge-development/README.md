@@ -86,12 +86,15 @@ uv run python -m conductor.gates.runtime_parity_gate "<repo cible>"
 # Supabase côté serveur : getSession() de confiance, auth-helpers, proxy.ts avant Next 16 (TF-2008)
 uv run python -m conductor.gates.supabase_ssr_gate "<repo cible>"
 # Appels d'IA : effort réglé, arrêt lu, troncature et refus traités, valeurs périssables datées (TF-2774)
-uv run python -m conductor.gates.appel_ia_gate "<repo cible>/backend"
+uv run python -m conductor.gates.appel_ia_gate "<repo cible>/backend" [--banc <banc.json>] [--taux-refus-max 0.2]
+# Simulateurs de fournisseurs : mêmes formats que le réel, échantillons réels anonymisés (TF-2772)
+uv run python -m conductor.gates.simulateur_fidele_gate "<repo cible>"
 ```
 Le premier est décrit au playbook (`../docs/run-playbook.md`, parité runtime, sous-contrôle 4).
 Le second cite dans son module les pages Supabase lues le 29/10/2026 qui fondent ses trois
 constats. Sa recette double sens : `tests/test_supabase_ssr_gate.py`. Le troisième est décrit au
-playbook (quatorzième discipline) ; sa recette : `tests/test_appel_ia_gate.py`.
+playbook (quatorzième discipline) ; sa recette : `tests/test_appel_ia_gate.py`. Le quatrième l'est à
+la quinzième discipline ; sa recette : `tests/test_simulateur_fidele_gate.py`.
 
 ## Skill de référence : intégrer OpenAI ou Gemini (TF-2108)
 Un produit qui appelle OpenAI ou Gemini s'appuie sur le skill
