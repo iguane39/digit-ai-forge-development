@@ -353,7 +353,9 @@ Une quatorzième est entrée le 22/11/2026, mesurée chez Produit-12 (TF-2774) �
 règle pour le modèle servi, et son arrêt se lit*.
 Une quinzième l'a rejointe le même jour, mesurée chez Produit-12 (TF-2772) — *un simulateur
 rejoue le réel*.
-**Quinze disciplines à ce jour.**
+Une seizième est entrée le 25/11/2026, mesurée chez Produit-12 le 23/11/2026 (TF-2860) — *un job
+planifié est échu au premier passage d'une base neuve*.
+**Seize disciplines à ce jour.**
 
 - **Frontière démo/production.** Tout artefact de démonstration (fixtures, comptes, données
   simulées, endpoints de peuplement) vit derrière un drapeau d'environnement explicite
@@ -1090,6 +1092,62 @@ rejoue le réel*.
   que la production n'a pas encore montrée n'est pas jugée) ; l'anonymisation n'est jugée que sur
   les adresses ; un simulateur dont le nom ne porte aucun des mots ci-dessus n'est pas reconnu et
   rend un SKIP ; la comparaison suppose des sorties en JSON, le produit écrit la conversion.
+
+- **Un job planifié est échu au premier passage d'une base neuve (TF-2860, 25/11/2026).** Un
+  traitement planifié qui ne tourne pas ne produit ni erreur ni alerte : rien ne le signale tant
+  qu'une sortie attendue ne manque pas. Tout job planifié du produit porte donc un test qui migre
+  une base NEUVE, démarre le planificateur et constate le job échu au premier passage ; et un
+  paramètre de période se lit sans défaut forcé, ou sa valeur se sème dans la migration qui
+  l'introduit. La recette du produit écrit le banc `jobs-planifies.json`
+  (`{"base": "neuve-migree", "jobs": [{"job", "periode_minutes", "echu_au_premier_tick"}]}`) :
+  la période que le planificateur a LUE sur cette base, jamais celle que l'écran de supervision
+  affiche.
+
+  - **J1, un planificateur a son banc.** Un module du produit qui porte un planificateur sans
+    `jobs-planifies.json` ne prouve rien : personne n'a constaté un job échu sur une base neuve.
+  - **J2, une période strictement positive.** Une période de 0 (ou absente, négative, non
+    numérique) ne fait jamais échoir le job ; un banc sans aucun job ne constate rien.
+  - **J3, échu au premier passage.** Un job qui attend sa période avant son premier passage n'est
+    pas constaté ; un job semé en retard l'est tard.
+  - **J4, une base neuve migrée.** Le banc dit `"base": "neuve-migree"` : une base de poste porte
+    des réglages que la production n'a pas, et rejoue un mécanisme qui n'existe pas en production.
+  - **J5, aucune période lue avec un défaut forcé à 0.** `lire_entier(cle, 0)` transmet « 0 » et
+    court-circuite le dictionnaire des défauts. Exemption d'une ligne, quand zéro est voulu
+    (« désactivé ») : le commentaire `# job-planifie: défaut zéro voulu`.
+
+  Mesure qui fait naître la discipline : le 23/11/2026, chez Produit-12 (RS-54), la période
+  `periode_issues_minutes` vivait dans le dictionnaire `DEFAUTS` sans qu'aucune migration la sème
+  (les 4 périodes plus anciennes l'étaient par `0001_init.sql`). `Job.periode_minutes` appelait
+  `lire_entier(cle, 0)` : période 0, job jamais échu, du 22/11 16:26 UTC au 23/11 19:22 UTC en
+  production, sans erreur. L'écran de supervision fusionnait `DEFAUTS` et affichait 1 440 ; la
+  suite de tests ne jouait jamais le planificateur sur une base neuve migrée.
+
+  Test : le gate `conductor/gates/job_planifie_gate.py` lit le code Python du produit, hors tests
+  et migrations (J5, la ligne et le remède nommés), et le banc (J1 à J4).
+
+  ```bash
+  uv run --project "<FORGE>" python -m conductor.gates.job_planifie_gate "<repo cible>/backend" \
+    [--banc "<repo cible>/forge/jobs-planifies.json"]
+  # attendu, jobs échus sur base neuve : « job-planifie gate: PASS — N job(s) échu(s) … »
+  # attendu, période lue avec un défaut forcé : exit 1 + « [J5] <fichier>:<ligne> : … » et « remède : … »
+  # attendu, aucun planificateur dans le code : exit 0 + « job-planifie gate: SKIP (non jugé) — … »
+  # attendu, banc illisible : exit 2, jamais un PASS
+  ```
+
+  La recette joue le double sens : le planificateur mesuré chez Produit-12 est refusé (J5), puis le
+  même passe une fois la lecture corrigée et le banc écrit.
+
+  ```bash
+  uv run python -m pytest tests/test_job_planifie_gate.py
+  ```
+
+  Limites déclarées : le gate lit la forme d'un défaut forcé (un nom de période et un appel de
+  lecture dont le défaut est 0), pas toutes ses formes ; il ne sait pas qu'un job du code manque au
+  banc (les noms de jobs sont ceux du produit) ; la base du banc est NEUVE parce que le banc le
+  dit : la recette l'écrit, le gate ne la rejoue pas ; qu'une valeur soit SEMÉE dans la migration
+  qui introduit le paramètre n'est pas lu dans les fichiers de migration, seul le banc joué sur une
+  base neuve le montre ; un planificateur dont aucun mot n'est reconnu (`planificateur`,
+  `scheduler`, `apscheduler`, `crontab`, `tick`…) rend un SKIP.
 
 ## Quand lire les détails
 - **Phases A→E, classification de pièces jointes, sections pilote** → [conductor-run-playbook](conductor-run-playbook.md).
