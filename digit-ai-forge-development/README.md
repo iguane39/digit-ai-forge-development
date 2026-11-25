@@ -91,13 +91,16 @@ uv run python -m conductor.gates.appel_ia_gate "<repo cible>/backend" [--banc <b
 uv run python -m conductor.gates.simulateur_fidele_gate "<repo cible>"
 # Jobs planifiés : échus au premier passage d'une base neuve migrée, aucune période à défaut forcé (TF-2860)
 uv run python -m conductor.gates.job_planifie_gate "<repo cible>/backend" [--banc <jobs-planifies.json>]
+# Version servie : une seule source, importlib.metadata, ou un test de parité (TF-2863)
+uv run python -m conductor.gates.version_unique_gate "<repo cible>/backend"
 ```
 Le premier est décrit au playbook (`../docs/run-playbook.md`, parité runtime, sous-contrôle 4).
 Le second cite dans son module les pages Supabase lues le 29/10/2026 qui fondent ses trois
 constats. Sa recette double sens : `tests/test_supabase_ssr_gate.py`. Le troisième est décrit au
 playbook (quatorzième discipline) ; sa recette : `tests/test_appel_ia_gate.py`. Le quatrième l'est à
 la quinzième discipline ; sa recette : `tests/test_simulateur_fidele_gate.py`. Le cinquième l'est à
-la seizième discipline (recette : `tests/test_job_planifie_gate.py`).
+la seizième discipline (recette : `tests/test_job_planifie_gate.py`), le sixième à la dix-septième
+(recette : `tests/test_version_unique_gate.py`).
 
 ## Skill de référence : intégrer OpenAI ou Gemini (TF-2108)
 Un produit qui appelle OpenAI ou Gemini s'appuie sur le skill

@@ -353,9 +353,10 @@ Une quatorzième est entrée le 22/11/2026, mesurée chez Produit-12 (TF-2774) �
 règle pour le modèle servi, et son arrêt se lit*.
 Une quinzième l'a rejointe le même jour, mesurée chez Produit-12 (TF-2772) — *un simulateur
 rejoue le réel*.
-Une seizième est entrée le 25/11/2026, mesurée chez Produit-12 le 23/11/2026 (TF-2860) — *un job
-planifié est échu au premier passage d'une base neuve*.
-**Seize disciplines à ce jour.**
+Une seizième et une dix-septième sont entrées le 25/11/2026, mesurées chez Produit-12 le 23/11/2026
+(TF-2860, TF-2863) — *un job planifié est échu au premier passage d'une base neuve* et *la
+version servie se lit à une seule source*.
+**Dix-sept disciplines à ce jour.**
 
 - **Frontière démo/production.** Tout artefact de démonstration (fixtures, comptes, données
   simulées, endpoints de peuplement) vit derrière un drapeau d'environnement explicite
@@ -1148,6 +1149,50 @@ planifié est échu au premier passage d'une base neuve*.
   qui introduit le paramètre n'est pas lu dans les fichiers de migration, seul le banc joué sur une
   base neuve le montre ; un planificateur dont aucun mot n'est reconnu (`planificateur`,
   `scheduler`, `apscheduler`, `crontab`, `tick`…) rend un SKIP.
+
+- **La version servie se lit à une seule source (TF-2863, 25/11/2026).** La version qu'un produit
+  Python annonce (route de santé, pied de page, en-tête) se lit à UNE source :
+  `importlib.metadata.version("<paquet>")`, que `pyproject.toml` alimente. Une constante `VERSION`
+  recopiée dans le code est une seconde source, et elle diverge au premier changement de version
+  sans qu'aucun test le voie. Faute de lire la version du paquet, la constante est livrée avec un
+  test de parité qui la compare à `pyproject.toml` ou à `importlib.metadata`. Le gabarit amont que
+  le scaffold copie (`full-stack-fastapi-template`) n'est pas modifié par cette forge, et
+  `targets/fastapi-saas` ne porte aucune brique : la règle vit ici et dans le gate, pas dans un
+  fichier de gabarit.
+
+  - **V1, aucune constante qui diffère du paquet.** `VERSION`, `__version__` ou `APP_VERSION` vaut
+    autre chose que la version de `pyproject.toml` : le produit annonce une version que son paquet
+    n'a pas.
+  - **V2, une constante égale sans test de parité.** Elle vaut la version du paquet aujourd'hui et
+    divergera au prochain changement : retirer la constante, ou livrer le test qui la compare.
+
+  Mesure qui fait naître la discipline : le 23/11/2026, chez Produit-12 (RS-57), `pyproject.toml` et
+  la constante `VERSION` de `app/__init__.py` portaient la version, et aucun test ne les comparait.
+  L'image 0.9.2, construite depuis `2eedc6b`, répondait « 0.9.1 » sur `/sante` : vu au contrôle M-2
+  du staging seulement, après un audit complet et 1 475 tests verts.
+
+  Test : le gate `conductor/gates/version_unique_gate.py` lit `pyproject.toml` et les constantes de
+  version du code Python hors tests, et cherche le test de parité dans les tests.
+
+  ```bash
+  uv run --project "<FORGE>" python -m conductor.gates.version_unique_gate "<repo cible>/backend"
+  # attendu, une seule source : « version-unique gate: PASS — N produit(s), une seule source de version »
+  # attendu, constante 0.9.1 et paquet 0.9.2 : exit 1 + « [V1] <fichier>:<ligne> : … » et « remède : … »
+  # attendu, aucune version lue par le code : exit 0 + « version-unique gate: SKIP (non jugé) — … »
+  ```
+
+  La recette joue le double sens : le produit mesuré (constante à 0.9.1, paquet à 0.9.2) est refusé,
+  le même passe une fois la version lue par `importlib.metadata`.
+
+  ```bash
+  uv run python -m pytest tests/test_version_unique_gate.py
+  ```
+
+  Limites déclarées : le gate ne lit que `pyproject.toml` et les constantes Python (un
+  `package.json`, un `Dockerfile` ou une étiquette d'image porteurs d'une version ne sont pas
+  jugés) ; un test de parité se reconnaît à ses mots (la constante, et `pyproject` ou
+  `importlib.metadata`), pas à son effet ; il ne vérifie pas que le paquet lu par
+  `importlib.metadata` est le bon ; un code qui ne lit aucune version rend un SKIP.
 
 ## Quand lire les détails
 - **Phases A→E, classification de pièces jointes, sections pilote** → [conductor-run-playbook](conductor-run-playbook.md).
