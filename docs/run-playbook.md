@@ -883,8 +883,8 @@ version servie se lit à une seule source*.
     alerte, sans champ désigné, est bloquant.
   - **EF2, message près du champ.** À 120 px au plus du champ et dans la fenêtre, jamais en tête
     de page.
-  - **EF3, saisie reprise et forme attendue.** « « costcontrol » n'est pas un domaine complet.
-    Écris-le ainsi : costcontrol.domaine-du-client.fr. » Un code interne (`CIBLE_INVALIDE`) ne
+  - **EF3, saisie reprise et forme attendue.** « « monappli » n'est pas un domaine complet.
+    Écris-le ainsi : monappli.domaine-du-client.fr. » Un code interne (`CIBLE_INVALIDE`) ne
     s'affiche jamais seul.
   - **EF4, envoi retenu.** Aucune requête d'écriture ni navigation ne part tant qu'un champ est
     invalide.

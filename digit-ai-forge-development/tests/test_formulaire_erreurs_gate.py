@@ -50,7 +50,7 @@ _RAPPORT_ROUGE: dict[str, Any] = {
         {
             "sev": "bloquant",
             "regle": "EF1",
-            "msg": "champ « Domaine du client », valeur fausse « costcontrol » : le champ n'est "
+            "msg": "champ « Domaine du client », valeur fausse « monappli » : le champ n'est "
             "pas désigné. Le refus s'affiche ailleurs : « Refusé : CIBLE_INVALIDE », à 595 px.",
             "where": "http://127.0.0.1:8000/clients.html",
         },
@@ -380,7 +380,7 @@ _PAGE_BANDEAU = """<!DOCTYPE html>
     <div class="champ">
       <label for="domaine">Domaine du client</label>
       <input id="domaine" name="domaine" type="text" required pattern="[a-z0-9]+(\\.[a-z0-9]+)+"
-             data-valeur-fausse="costcontrol">
+             data-valeur-fausse="monappli">
     </div>
     <div class="champ">
       <label for="courriel">Courriel du contact</label>
@@ -419,7 +419,7 @@ _PAGE_COMPOSANT = """<!DOCTYPE html>
     <div class="champ">
       <label for="domaine">Domaine du client</label>
       <input id="domaine" name="domaine" type="text" required pattern="[a-z0-9]+(\\.[a-z0-9]+)+"
-             data-valeur-fausse="costcontrol" data-exemple="costcontrol.client.fr">
+             data-valeur-fausse="monappli" data-exemple="monappli.client.fr">
     </div>
     <div class="champ">
       <label for="courriel">Courriel du contact</label>

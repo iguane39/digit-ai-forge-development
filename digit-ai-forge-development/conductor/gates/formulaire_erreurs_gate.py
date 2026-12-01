@@ -74,8 +74,8 @@ REMEDES: dict[str, str] = {
     ),
     "EF3": (
         "le message reprend la saisie et donne la forme attendue (data-exemple du champ) : "
-        "« costcontrol » n'est pas un domaine complet, écris-le ainsi : "
-        "costcontrol.domaine-du-client.fr (E-19 du plancher d'écriture)"
+        "« monappli » n'est pas un domaine complet, écris-le ainsi : "
+        "monappli.domaine-du-client.fr (E-19 du plancher d'écriture)"
     ),
     "EF4": (
         "retenir l'envoi (preventDefault, pas de requête ni de navigation) tant qu'un champ "
