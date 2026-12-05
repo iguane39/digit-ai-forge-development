@@ -116,7 +116,7 @@ GateName = Literal[
     "code", "design", "regression", "traceability", "demo-markers", "affordances",
     "ai-antipatterns", "mutation", "static-cache", "porte-neutralisee", "runtime-parity",
     "supabase-ssr", "formulaire-erreurs", "appel-ia", "simulateur-fidele", "job-planifie",
-    "version-unique",
+    "version-unique", "pile-isolee",
 ]
 
 

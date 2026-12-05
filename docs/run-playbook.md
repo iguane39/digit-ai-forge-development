@@ -356,7 +356,9 @@ rejoue le réel*.
 Une seizième et une dix-septième sont entrées le 25/11/2026, mesurées chez Produit-12 le 23/11/2026
 (TF-2860, TF-2863) — *un job planifié est échu au premier passage d'une base neuve* et *la
 version servie se lit à une seule source*.
-**Dix-sept disciplines à ce jour.**
+Une dix-huitième est entrée le 05/12/2026, mesurée chez Produit-82 le 01/12/2026 (TF-3000, TF-3003,
+TF-3010) — *une pile se lance plusieurs fois sur un poste, et une mesure se joue depuis un commit*.
+**Dix-huit disciplines à ce jour.**
 
 - **Frontière démo/production.** Tout artefact de démonstration (fixtures, comptes, données
   simulées, endpoints de peuplement) vit derrière un drapeau d'environnement explicite
@@ -1193,6 +1195,136 @@ version servie se lit à une seule source*.
   jugés) ; un test de parité se reconnaît à ses mots (la constante, et `pyproject` ou
   `importlib.metadata`), pas à son effet ; il ne vérifie pas que le paquet lu par
   `importlib.metadata` est le bon ; un code qui ne lit aucune version rend un SKIP.
+
+- **Une pile se lance plusieurs fois sur un poste, et une mesure se joue depuis un commit
+  (TF-3003, TF-3010, TF-3000, 05/12/2026).** Plusieurs agents d'une même vague, ou plusieurs
+  sessions du même produit, lancent la pile Docker du produit en même temps sur le même poste.
+  Ses ports hôte, son nom de projet et les noms de ses images, conteneurs, volumes et réseaux se
+  règlent donc par l'environnement : une valeur écrite en dur est une ressource que deux piles se
+  disputent. Une série de tests ne se mesure pas non plus dans un dossier que d'autres sessions
+  modifient.
+
+  **Convention de pile.** Une variable `PILE` porte le suffixe de la session ou de la copie de
+  travail (le commit court mesuré, ou le nom de la copie). Le nom du projet Compose
+  est `<produit>-<PILE>`, chaque port hôte vient d'une variable `PORT_<SERVICE>` dont la valeur par
+  défaut reste celle d'aujourd'hui, et toute image construite par le produit porte `PILE` en
+  étiquette. Gabarit, que le produit recopie dans son `docker-compose.yml` :
+
+  ```yaml
+  services:
+    api:
+      build: ./backend
+      image: produit-api:${PILE:-local}
+      ports:
+        - "${PORT_API:-8000}:8000"
+    db:
+      image: postgres:16
+      ports:
+        - "127.0.0.1:${PORT_DB:-5432}:5432"
+      volumes:
+        - donnees:/var/lib/postgresql/data
+  volumes:
+    donnees:
+  ```
+
+  et, dans le `Makefile` qui lance la série :
+
+  ```make
+  export PILE ?= local
+  export COMPOSE_PROJECT_NAME ?= produit-$(PILE)
+  test:
+  	docker compose up -d --wait
+  	pytest
+  ```
+
+  Le `export` compte : sans lui, GNU Make ne transmet pas `COMPOSE_PROJECT_NAME` à la commande
+  qu'il lance (mesuré le 05/12/2026 avec GNU Make 4.4.1 : la commande lit une valeur vide,
+  alors que `export` lui donne `produit-m-abc12` pour `PILE=m-abc12`).
+
+  Le gabarit amont que le scaffold copie (`full-stack-fastapi-template`) n'est pas modifié par cette
+  forge, et `targets/fastapi-saas` ne porte aucune brique : la règle vit ici et dans le gate, comme
+  pour la discipline précédente. Un volume ou un conteneur sans `name:` ni `container_name:` prend
+  le nom du projet, et une image construite sans `image:` prend aussi le nom du projet : c'est le
+  comportement documenté de Compose, non rejoué ici.
+
+  - **I1, un port hôte réglable.** Une entrée `ports:` qui publie un port hôte écrit en dur
+    (`"8000:8000"`, `published: 8080`) interdit à une seconde pile du poste de démarrer. Sont
+    admis : `"${PORT_API:-8000}:8000"`, le port du conteneur seul (`"8000"`, le poste choisit) et
+    une plage.
+  - **I2, aucun `container_name` en dur.** Un nom de conteneur fixe empêche un second lancement ;
+    le retirer, ou le suffixer par `PILE`.
+  - **I3, un nom de projet lu de l'environnement.** `docker compose -p produit` ou
+    `COMPOSE_PROJECT_NAME := produit` dans un Makefile ou un script fait lancer la même pile à
+    deux copies de travail. `COMPOSE_PROJECT_NAME ?= …` et toute valeur interpolée passent.
+  - **I4, une image construite ne porte pas un nom fixe.** Un service avec `build:` et
+    `image: produit-api` reconstruit la même étiquette depuis chaque copie : la dernière
+    reconstruction remplace l'image que les autres sessions utilisent.
+  - **I5, un volume ou un réseau sans `name:` en dur.** Hors `external`, deux piles écriraient dans
+    la même ressource.
+
+  Exemption d'une ligne, quand le partage est voulu (une pile de production, un volume externe) :
+  le commentaire `# pile-isolee: fixe voulu`, sur la ligne ou sur la ligne qui la précède.
+
+  **Trois règles de méthode, que nul gate ne juge** : un gate lit des fichiers, pas la manière
+  dont une session lance sa série. Elles se tiennent à la lecture et à la revue.
+
+  - **Une vague se découpe par groupe de fichiers indépendants, un agent et une pile par
+    groupe.** Les agents d'un même groupe se suivent ; ceux de groupes distincts tournent en
+    parallèle, chacun avec son `PILE` et ses ports. Une vague à un seul agent parce que la pile
+    est fixe est le défaut que I1 à I5 retirent.
+  - **Une mesure de durée ou de verdict se joue depuis un commit, jamais depuis un dossier que
+    d'autres modifient.** La copie est extraite par `git archive` : elle ne porte ni le travail
+    non commité d'une autre session, ni ses fichiers neufs. Un fichier d'environnement ignoré par
+    git n'y entre pas non plus ; le produit en fournit un à la copie par sa propre voie, jamais par
+    une copie de dossier.
+  - **Deux séries, la rapide pendant l'écriture et la complète en fin de vague.** La rapide joue
+    les seuls tests du groupe de fichiers touché, sans reconstruire la pile ; la complète se joue
+    une fois, depuis le commit de fin de vague, par le bloc ci-dessous. Une série complète jouée à
+    chaque passe de chaque agent est le coût que le retour mesure.
+
+  ```bash
+  COMMIT=$(git rev-parse --short HEAD)       # le commit à mesurer
+  SERIE="${TMPDIR:-/tmp}/serie-$COMMIT"      # un dossier propre à cette mesure
+  mkdir -p "$SERIE" && git archive "$COMMIT" | tar -x -C "$SERIE"
+  cd "$SERIE" && PILE="m-$COMMIT" make test  # le Makefile lit PILE, donc nomme la pile
+  ```
+
+  Mesures qui font naître la discipline, au retour de Produit-82 du 01/12/2026, rapportées par le
+  produit et non rejouées ici. RT-107 (TF-3003) : les ports et le nom de projet de
+  `docker-compose.yml` étaient fixes ; les deux vagues du 01/12 ont tourné avec un seul agent
+  chacune (3 h 37, puis plus de 4 h), soit plus de 7 h d'agents en série sur la journée. RT-114
+  (TF-3010) : pendant une mesure de durée des tests, une autre session du produit a modifié des
+  tests sans commit et reconstruit une image au nom commun à toutes les sessions ; la mesure dans le
+  dossier partagé a échoué pour cette seule raison, 27,1 minutes de série perdues et un essai entier
+  rejoué dans une copie `git archive`. RT-104 (TF-3000) : `make test` durait 46 minutes, la pile
+  reconstruite, 200 tests l'un après l'autre (600 s), puis 4 parcours navigateur en série, et la
+  série était jouée 2 fois par vague.
+
+  Test : le gate `conductor/gates/pile_isolee_gate.py` lit les fichiers compose du produit
+  (`docker-compose*.yml|yaml`, `compose*.yml|yaml`) et ses scripts de lancement (Makefile, `*.mk`,
+  `*.sh`, `*.ps1`, `justfile`).
+
+  ```bash
+  uv run --project "<FORGE>" python -m conductor.gates.pile_isolee_gate "<repo cible>"
+  # attendu, pile réglable : « pile-isolee gate: PASS — N fichier(s) compose, ports, noms et ressources réglables »
+  # attendu, port 8000:8000 en dur : exit 1 + « [I1] <fichier>:<ligne> : … » et « remède : … »
+  # attendu, aucun fichier compose : exit 0 + « pile-isolee gate: SKIP (non jugé) — … »
+  # attendu, tous les fichiers compose illisibles : exit 0 + SKIP qui dit « illisible(s) », jamais un PASS
+
+  # La recette joue le double sens : le produit mesuré (ports, nom de projet, image, conteneur et
+  # volume en dur) est refusé par les cinq règles, puis le même passe une fois les valeurs réglables.
+  # Elle juge aussi le gabarit ci-dessus, et rejoue la mesure depuis un commit : la copie `git archive`
+  # n'emporte ni la modification non commitée d'un test, ni un fichier non suivi.
+  uv run python -m pytest tests/test_pile_isolee_gate.py
+  ```
+
+  Limites déclarées : le gate lit la FORME des fichiers, pas l'environnement de l'appel : une pile
+  réglable que deux sessions lancent avec le même `PILE` entre en collision, et le gate ne le voit
+  pas ; un nom de projet posé dans un fichier d'environnement (`.env*`, jamais lus) ou dans la ligne
+  de commande d'une chaîne CI n'est pas jugé ; un port fixé par `network_mode: host` ou par l'image
+  elle-même, un fichier compose généré ou inclus par `include:` ne sont pas jugés ; un script qui
+  lance Docker sans le mot `compose` sur la ligne n'est pas lu ; les trois règles de méthode ne
+  portent aucun contrôle. Un produit sans fichier compose rend un SKIP.
 
 ## Quand lire les détails
 - **Phases A→E, classification de pièces jointes, sections pilote** → [conductor-run-playbook](conductor-run-playbook.md).
