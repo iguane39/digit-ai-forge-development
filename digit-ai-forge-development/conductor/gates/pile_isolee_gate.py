@@ -37,8 +37,10 @@ nommé) : le commentaire `# pile-isolee: fixe voulu`, sur la ligne ou sur la lig
 Ce que le gate ne juge pas (``non_juge``) : qu'une pile réglable soit RÉGLÉE par la session qui la
 lance (le gate lit la forme du fichier, pas l'environnement de l'appel) ; un nom de projet posé
 dans un fichier d'environnement (`.env*`, jamais lus) ou dans la ligne de commande d'une chaîne
-CI ; un port fixé par `network_mode: host` ou par l'image elle-même ; un fichier compose généré ou
-inclus par `include:` ; et un produit sans fichier compose (rendu SKIP).
+CI ; un `name:` de premier niveau écrit en dur dans le fichier compose (sa priorité sur
+`COMPOSE_PROJECT_NAME` n'a pas été mesurée) ; un port fixé par `network_mode: host` ou par l'image
+elle-même ; un fichier compose généré ou inclus par `include:` ; et un produit sans fichier
+compose (rendu SKIP).
 """
 
 from __future__ import annotations

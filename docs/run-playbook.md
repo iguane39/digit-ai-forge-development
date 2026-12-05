@@ -1321,7 +1321,10 @@ TF-3010) — *une pile se lance plusieurs fois sur un poste, et une mesure se jo
   Limites déclarées : le gate lit la FORME des fichiers, pas l'environnement de l'appel : une pile
   réglable que deux sessions lancent avec le même `PILE` entre en collision, et le gate ne le voit
   pas ; un nom de projet posé dans un fichier d'environnement (`.env*`, jamais lus) ou dans la ligne
-  de commande d'une chaîne CI n'est pas jugé ; un port fixé par `network_mode: host` ou par l'image
+  de commande d'une chaîne CI n'est pas jugé ; un `name:` de premier niveau écrit en dur dans le
+  fichier compose n'est pas jugé non plus, parce que sa priorité sur `COMPOSE_PROJECT_NAME` n'a pas
+  été mesurée ici (`docker compose config` sans `--quiet` est refusé par le hook des fichiers
+  d'environnement) ; un port fixé par `network_mode: host` ou par l'image
   elle-même, un fichier compose généré ou inclus par `include:` ne sont pas jugés ; un script qui
   lance Docker sans le mot `compose` sur la ligne n'est pas lu ; les trois règles de méthode ne
   portent aucun contrôle. Un produit sans fichier compose rend un SKIP.
